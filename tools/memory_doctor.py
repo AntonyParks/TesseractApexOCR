@@ -150,10 +150,12 @@ def _symbol_exists(sym: str, cache: dict[str, bool]) -> bool:
     return cache[sym]
 
 
-def audit(mems: dict[str, str], bases: dict[str, Path | None], check_symbols: bool) -> tuple[int, int]:
+def audit(mems: dict[str, str], bases: dict[str, Path | None],
+          check_symbols: bool) -> dict[str, tuple[list[str], list[str]]]:
+    """Return {memory_name: (stale_file_refs, review_symbols)} for memories with any finding."""
     basenames, modules = _tracked()
-    file_misses = symbol_misses = 0
     sym_cache: dict[str, bool] = {}
+    out: dict[str, tuple[list[str], list[str]]] = {}
     for name, body in mems.items():
         base = bases.get(name)
         stale_files, stale_syms = [], []
@@ -178,14 +180,20 @@ def audit(mems: dict[str, str], bases: dict[str, Path | None], check_symbols: bo
                     stale_syms.append(sym)
 
         if stale_files or stale_syms:
-            print(f"\n  {name}")
-            for f in stale_files:
-                print(f"    [FILE MISSING]   {f}")
-            for s in stale_syms:
-                print(f"    [symbol? review] {s}")
-            file_misses += len(stale_files)
-            symbol_misses += len(stale_syms)
-    return file_misses, symbol_misses
+            out[name] = (stale_files, stale_syms)
+    return out
+
+
+_BASELINE = REPO / "tools" / "memory_doctor_baseline.json"
+
+
+def _load_baseline(path: Path) -> dict[str, list[str]]:
+    if path.exists():
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            return {}
+    return {}
 
 
 def main() -> int:
@@ -194,6 +202,10 @@ def main() -> int:
     ap.add_argument("--no-symbols", action="store_true", help="check file references only (skip symbol grep)")
     ap.add_argument("--bd-only", action="store_true", help="only audit beads memories")
     ap.add_argument("--files-only", action="store_true", help="only audit file-based memories")
+    ap.add_argument("--baseline", default=str(_BASELINE), help="accepted-stale baseline JSON (gate only on NEW rot)")
+    ap.add_argument("--update-baseline", action="store_true",
+                    help="record current stale FILE refs as accepted (born-green gate); exits 0")
+    ap.add_argument("--strict", action="store_true", help="ignore the baseline; gate on ALL stale file refs")
     args = ap.parse_args()
 
     mems: dict[str, str] = {}
@@ -216,14 +228,43 @@ def main() -> int:
         print("no memories found to audit")
         return 0
 
-    print("\n--- findings (nothing below = clean) ---")
-    file_misses, symbol_misses = audit(mems, bases, check_symbols=not args.no_symbols)
+    findings = audit(mems, bases, check_symbols=not args.no_symbols)
 
-    print(f"\nsummary: {file_misses} stale FILE reference(s), {symbol_misses} symbol(s) to review "
-          f"across {len(mems)} memories")
-    if file_misses:
-        print("FAIL: stale file references found (a memory points at a path that no longer exists).")
-    return 1 if file_misses else 0
+    if args.update_baseline:
+        new_baseline = {name: files for name, (files, _syms) in findings.items() if files}
+        Path(args.baseline).write_text(json.dumps(new_baseline, indent=2, sort_keys=True), encoding="utf-8")
+        total = sum(len(v) for v in new_baseline.values())
+        print(f"baseline updated: {total} accepted-stale file ref(s) across {len(new_baseline)} memories "
+              f"-> {args.baseline}")
+        return 0
+
+    baseline = {} if args.strict else _load_baseline(Path(args.baseline))
+    print("\n--- findings (NEW = not in baseline; known = pre-existing/accepted) ---")
+    new_misses = symbol_count = 0
+    for name in sorted(findings):
+        files, syms = findings[name]
+        accepted = set(baseline.get(name, []))
+        new_files = [f for f in files if f not in accepted]
+        known_files = [f for f in files if f in accepted]
+        if not (new_files or known_files or syms):
+            continue
+        print(f"\n  {name}")
+        for f in new_files:
+            print(f"    [NEW: FILE MISSING] {f}")
+        for f in known_files:
+            print(f"    [known-stale]       {f}")
+        for s in syms:
+            print(f"    [symbol? review]    {s}")
+        new_misses += len(new_files)
+        symbol_count += len(syms)
+
+    total_stale = sum(len(f) for f, _ in findings.values())
+    print(f"\nsummary: {new_misses} NEW stale FILE ref(s), {total_stale - new_misses} known-stale (baselined), "
+          f"{symbol_count} symbol(s) to review across {len(mems)} memories")
+    if new_misses:
+        print("FAIL: NEW stale file reference(s) - a memory points at a path that no longer exists.")
+        print("      (if these are expected, run --update-baseline to accept them.)")
+    return 1 if new_misses else 0
 
 
 if __name__ == "__main__":

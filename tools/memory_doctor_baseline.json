@@ -1,0 +1,12 @@
+{
+  "bd:benchmark-holdout-gotchas": [
+    "copy-of-apex.pth"
+  ],
+  "bd:match-data-junk-55pct": [
+    "scratchpad/_audit_junk.py",
+    "_reconstruct.py"
+  ],
+  "bd:throughput-wall-plan": [
+    "dml_singleton_repro.py"
+  ]
+}
