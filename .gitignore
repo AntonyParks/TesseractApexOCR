@@ -12,6 +12,11 @@ rank_cache.json
 cloudflared.exe
 .idea/
 .claude/
+
+# Secrets / tunnel credentials (flagged by tools/trust_scan.py)
+*.pem
+.cloudflared/
+*credentials*.json
 edge_profile/
 
 # Databases & Logs
