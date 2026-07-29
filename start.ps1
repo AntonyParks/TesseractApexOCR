@@ -10,18 +10,9 @@ $Python    = "$PSScriptRoot\.venv\Scripts\python.exe"
 $OcrScript = "$PSScriptRoot\ocr.py"
 $ApiScript = "$PSScriptRoot\api.py"
 
-# Load .env for Vercel credentials
-$EnvFile = "$PSScriptRoot\.env"
-if (Test-Path $EnvFile) {
-    Get-Content $EnvFile | Where-Object { $_ -match "^\s*[^#].+=.+" } | ForEach-Object {
-        $k, $v = $_ -split "=", 2
-        [System.Environment]::SetEnvironmentVariable($k.Trim(), $v.Trim(), "Process")
-    }
-}
-$VercelToken      = $env:VERCEL_TOKEN
-$VercelProjectId  = $env:VERCEL_PROJECT_ID
-$VercelEnvId      = $env:VERCEL_ENV_ID
-$VercelDeployHook = $env:VERCEL_DEPLOY_HOOK
+# Vercel credentials / .env are no longer needed here: the named tunnel gives a stable API
+# hostname, so NEXT_PUBLIC_API_URL is set once in Vercel and never patched per-restart. The Python
+# processes still read .env directly via config.py.
 
 # Find cloudflared — project root first, then PATH
 $Cloudflared = "$PSScriptRoot\cloudflared.exe"
@@ -46,44 +37,21 @@ $apiJob = Start-Job -ScriptBlock {
 } -ArgumentList $Python, $ApiScript, $PSScriptRoot -Name "apex-api"
 Write-Host "[api] Started (job id $($apiJob.Id))" -ForegroundColor Cyan
 
-# ── Cloudflare quick tunnel ────────────────────────────────────────────────
+# ── Cloudflare named tunnel -> stable https://api.apex-elo.com ─────────────
+# The named tunnel apex-api routes api.apex-elo.com -> localhost:8080 with a PERMANENT hostname
+# (config: ~/.cloudflared/config.yml, creds: ~/.cloudflared/<uuid>.json). Because the URL never
+# changes, Vercel's NEXT_PUBLIC_API_URL is set ONCE and needs no per-restart patch/redeploy. This
+# replaced the old quick tunnel, whose throwaway URL rotated every launch and required PATCHing
+# Vercel + hitting a deploy hook here (which silently broke when the frontend repo was reconciled).
 if ($Cloudflared) {
     $tunnelJob = Start-Job -ScriptBlock {
         param($cf)
         while ($true) {
-            & $cf tunnel --url http://localhost:8080 2>&1
+            & $cf tunnel run apex-api 2>&1
             Start-Sleep -Seconds 10
         }
     } -ArgumentList $Cloudflared -Name "apex-tunnel"
-    Write-Host "[tunnel] Started (job id $($tunnelJob.Id))" -ForegroundColor Cyan
-    Write-Host "[tunnel] Waiting for public URL (up to 30s)..." -ForegroundColor Yellow
-    $tunnelUrl = $null
-    for ($i = 0; $i -lt 30 -and -not $tunnelUrl; $i++) {
-        Start-Sleep -Seconds 1
-        $tunnelUrl = Receive-Job $tunnelJob | Where-Object { $_ -match "https://[^\s]+trycloudflare\.com" } | Select-Object -Last 1
-    }
-    if ($tunnelUrl) {
-        if ($tunnelUrl -match "(https://[^\s]+trycloudflare\.com[^\s]*)") { $tunnelUrl = $Matches[1] }
-        Write-Host "[tunnel] PUBLIC URL: $tunnelUrl" -ForegroundColor Green
-
-        # Auto-update Vercel env var and trigger redeploy
-        if ($VercelToken -and $VercelEnvId -and $VercelDeployHook) {
-            Write-Host "[vercel] Updating NEXT_PUBLIC_API_URL..." -ForegroundColor Cyan
-            $headers = @{ Authorization = "Bearer $VercelToken"; "Content-Type" = "application/json" }
-            try {
-                $body = @{ value = $tunnelUrl } | ConvertTo-Json
-                Invoke-RestMethod -Method Patch `
-                    -Uri "https://api.vercel.com/v9/projects/$VercelProjectId/env/$VercelEnvId" `
-                    -Headers $headers -Body $body | Out-Null
-                Invoke-RestMethod -Method Post -Uri $VercelDeployHook | Out-Null
-                Write-Host "[vercel] Redeploy triggered. Site live in ~1 min: https://ocr-frontend-phi.vercel.app" -ForegroundColor Green
-            } catch {
-                Write-Host "[vercel] Update failed: $_" -ForegroundColor Red
-            }
-        }
-    } else {
-        Write-Host "[tunnel] URL not detected yet. Run: Receive-Job -Name apex-tunnel" -ForegroundColor Yellow
-    }
+    Write-Host "[tunnel] Started named tunnel apex-api -> https://api.apex-elo.com (job id $($tunnelJob.Id))" -ForegroundColor Cyan
 }
 
 # ── ocr.py foreground with auto-restart ───────────────────────────────────
