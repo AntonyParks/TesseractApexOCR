@@ -187,13 +187,27 @@ table.data tbody tr:hover { background: var(--surface-hover); }
 
 /* segmented control (filters) */
 .seg { display: inline-flex; border: 1px solid var(--border-strong); border-radius: var(--r-sm); overflow: hidden; }
-.seg a {
+.seg a, .seg button {
   padding: 0.35rem 0.7rem; font-size: 0.8rem; color: var(--text-muted);
-  border-left: 1px solid var(--border-strong); transition: background 120ms, color 120ms;
+  border: none; border-left: 1px solid var(--border-strong); background: transparent;
+  cursor: pointer; font-family: inherit; transition: background 120ms, color 120ms;
 }
-.seg a:first-child { border-left: none; }
-.seg a:hover { color: var(--text); background: var(--bg-elev); }
-.seg a.active { background: var(--gold-soft); color: var(--gold); }
+.seg a:first-child, .seg button:first-child { border-left: none; }
+.seg a:hover, .seg button:hover { color: var(--text); background: var(--bg-elev); }
+.seg a.active, .seg button.active { background: var(--gold-soft); color: var(--gold); }
+
+/* sortable table headers */
+th.sortable { padding: 0; }
+.th-btn {
+  display: inline-flex; align-items: center; gap: 0.3rem; width: 100%;
+  justify-content: flex-end; padding: 0.6rem 0.8rem;
+  background: transparent; border: none; cursor: pointer;
+  font: inherit; color: inherit; text-transform: uppercase;
+  letter-spacing: 0.05em; font-size: 0.72rem; font-weight: 600;
+  transition: color 120ms;
+}
+.th-btn:hover { color: var(--gold); }
+.sort-caret { font-size: 0.6rem; color: var(--gold); min-width: 0.6em; }
 
 /* pagination */
 .pager { display: flex; align-items: center; gap: 0.5rem; justify-content: center; margin-top: 1.5rem; }
