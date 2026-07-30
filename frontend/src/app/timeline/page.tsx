@@ -51,15 +51,15 @@ export default function TimelinePage() {
       .catch(() => setError(`Could not load match ${selectedId}`));
   }, [selectedId]);
 
-  if (error) return <p style={{ color: "#f87" }}>{error}</p>;
-  if (!matches) return <p style={{ color: "#888" }}>Loading matches…</p>;
+  if (error) return <div className="notice notice-err">{error}</div>;
+  if (!matches) return <div className="empty">Loading matches…</div>;
 
   const visible = filter
     ? matches.filter((m) => m.streamer.toLowerCase().includes(filter.toLowerCase()))
     : matches;
 
   return (
-    <div style={{ display: "grid", gridTemplateColumns: "220px minmax(0,1fr) 220px", gap: "1rem", alignItems: "start" }}>
+    <div className="tl-grid">
       <MatchRail
         matches={visible}
         filter={filter}

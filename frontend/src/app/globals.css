@@ -235,6 +235,33 @@ table.data tbody tr:hover { background: var(--surface-hover); }
   border-radius: var(--r-sm);
 }
 
+/* ------------------------------ forms ----------------------------------- */
+
+.input {
+  padding: 0.5rem 0.7rem; border-radius: var(--r-sm);
+  border: 1px solid var(--border-strong); background: var(--bg-elev);
+  color: var(--text); font-size: 0.9rem; outline: none; width: 100%;
+  transition: border-color 120ms, box-shadow 120ms;
+}
+.input::placeholder { color: var(--text-faint); }
+.input:focus-visible { box-shadow: var(--ring); border-color: var(--gold); }
+.form-row { display: flex; gap: 0.5rem; margin: 1rem 0 1.5rem; max-width: 480px; }
+
+.code {
+  font-family: var(--mono); background: #0d0d0d; padding: 1px 5px;
+  border-radius: var(--r-sm); font-size: 0.78rem; color: #bbb; word-break: break-word;
+}
+
+/* ---------------------------- timeline grid ----------------------------- */
+
+.tl-grid {
+  display: grid; grid-template-columns: 220px minmax(0, 1fr) 220px;
+  gap: 1rem; align-items: start;
+}
+@media (max-width: 860px) {
+  .tl-grid { grid-template-columns: 1fr; }
+}
+
 /* ------------------------------ footer ---------------------------------- */
 
 .footer {
