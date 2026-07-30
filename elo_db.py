@@ -245,6 +245,15 @@ def get_matches(streamer: Optional[str] = None, limit: int = 50, offset: int = 0
         return [dict(r) for r in rows]
 
 
+def get_total_matches_count(streamer: Optional[str] = None, path: Path = ELO_DB_PATH) -> int:
+    with get_conn(path) as conn:
+        if streamer:
+            row = conn.execute("SELECT COUNT(*) FROM matches WHERE streamer = ?", (streamer,)).fetchone()
+        else:
+            row = conn.execute("SELECT COUNT(*) FROM matches").fetchone()
+        return row[0]
+
+
 def get_match(match_id: str, path: Path = ELO_DB_PATH) -> Optional[dict]:
     with get_conn(path) as conn:
         match = conn.execute(

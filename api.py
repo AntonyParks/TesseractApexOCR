@@ -277,7 +277,8 @@ def get_matches(
     if not elo_db.ELO_DB_PATH.exists():
         raise HTTPException(status_code=503, detail="ELO database not found. Run reprocess.py first.")
     matches = elo_db.get_matches(streamer=streamer, limit=limit, offset=offset)
-    return {"total": len(matches), "offset": offset, "limit": limit, "matches": matches}
+    total = elo_db.get_total_matches_count(streamer=streamer)
+    return {"total": total, "offset": offset, "limit": limit, "matches": matches}
 
 
 @app.get("/matches/{match_id}")
