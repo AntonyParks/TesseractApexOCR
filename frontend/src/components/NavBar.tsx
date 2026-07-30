@@ -1,29 +1,41 @@
+"use client";
+
 import Link from "next/link";
+import { usePathname } from "next/navigation";
+
+const LINKS = [
+  { href: "/", label: "Leaderboard" },
+  { href: "/matches", label: "Matches" },
+  { href: "/timeline", label: "Timeline" },
+  { href: "/audit", label: "Audit" },
+];
+
+function isActive(pathname: string, href: string): boolean {
+  if (href === "/") return pathname === "/" || pathname.startsWith("/player");
+  return pathname === href || pathname.startsWith(href + "/");
+}
 
 export default function NavBar() {
+  const pathname = usePathname() || "/";
   return (
-    <nav style={{
-      background: "#0f0f0f",
-      borderBottom: "1px solid #222",
-      padding: "0 1.5rem",
-      display: "flex",
-      alignItems: "center",
-      gap: "1.5rem",
-      height: "52px",
-    }}>
-      <Link href="/" style={{ fontWeight: 700, fontSize: "1rem", color: "#e8d5a3", textDecoration: "none", letterSpacing: "0.05em" }}>
-        APEX OCR
-      </Link>
-      <Link href="/" style={navLink}>Leaderboard</Link>
-      <Link href="/matches" style={navLink}>Matches</Link>
-      <Link href="/timeline" style={navLink}>Timeline</Link>
-      <Link href="/audit" style={navLink}>Audit</Link>
+    <nav className="nav">
+      <div className="nav-inner">
+        <Link href="/" className="brand" aria-label="Apex OCR home">
+          APEX<span>·</span>OCR
+        </Link>
+        <div className="nav-links">
+          {LINKS.map((l) => (
+            <Link
+              key={l.href}
+              href={l.href}
+              className={`nav-link${isActive(pathname, l.href) ? " active" : ""}`}
+              aria-current={isActive(pathname, l.href) ? "page" : undefined}
+            >
+              {l.label}
+            </Link>
+          ))}
+        </div>
+      </div>
     </nav>
   );
 }
-
-const navLink: React.CSSProperties = {
-  color: "#aaa",
-  textDecoration: "none",
-  fontSize: "0.875rem",
-};
