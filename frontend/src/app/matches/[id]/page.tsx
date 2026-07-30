@@ -1,8 +1,18 @@
 import Link from "next/link";
+import type { Metadata } from "next";
 import { api, MatchKill, MatchPlacement } from "@/lib/api";
+import { signed } from "@/lib/format";
 import { notFound } from "next/navigation";
 
 export const revalidate = 60;
+
+export const metadata: Metadata = { title: "Match" };
+
+function durationMin(start: string, end: string): number {
+  const a = new Date(start.replace(" ", "T")).getTime();
+  const b = new Date(end.replace(" ", "T")).getTime();
+  return Math.max(0, Math.round((b - a) / 60000));
+}
 
 export default async function MatchDetailPage({ params }: { params: { id: string } }) {
   const id = decodeURIComponent(params.id);
@@ -12,96 +22,100 @@ export default async function MatchDetailPage({ params }: { params: { id: string
     data = await api.match(id);
   } catch (e: unknown) {
     if (e instanceof Error && e.message.startsWith("404")) notFound();
-    return <p style={{ color: "#f87" }}>Could not reach API.</p>;
+    return <div className="notice notice-err">Could not reach the API.</div>;
   }
 
   const m = data.match;
 
   return (
     <>
-      <Link href="/matches" style={{ color: "#888", textDecoration: "none", fontSize: "0.85rem" }}>
-        ← Matches
-      </Link>
+      <Link href="/matches" className="backlink">← Matches</Link>
 
-      <h1 style={{ marginTop: "0.75rem", fontSize: "1.4rem" }}>
-        {new Date(m.start_time).toLocaleString()}
-      </h1>
-      <p style={{ color: "#888", marginTop: "0.25rem" }}>
-        {m.streamer} · {m.kill_count} kills · {m.players_observed} players
+      <div style={{ display: "flex", alignItems: "center", gap: "0.6rem", flexWrap: "wrap", margin: "0.75rem 0 0.25rem" }}>
+        <h1 className="page-title" style={{ fontSize: "1.4rem" }}>{m.streamer}</h1>
+        {m.merged_from && <span className="badge badge-gold" title="Co-lobby streamers merged">merged</span>}
+      </div>
+      <p className="page-sub">
+        {new Date(m.start_time.replace(" ", "T")).toLocaleString()} · {durationMin(m.start_time, m.end_time)} min ·{" "}
+        {m.kill_count} kills · {m.players_observed} players
       </p>
+      {m.merged_from && (
+        <p className="page-sub" style={{ color: "var(--gold)", marginTop: 4 }}>
+          Combined view — also includes {m.merged_from.split(",").length} co-lobby record(s).
+        </p>
+      )}
 
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "2rem", marginTop: "1.5rem" }}>
-        {/* ELO Changes */}
-        <div>
-          <h2 style={{ fontSize: "1rem", color: "#aaa", marginTop: 0 }}>ELO Changes</h2>
-          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "0.85rem" }}>
-            <thead>
-              <tr style={{ borderBottom: "1px solid #333", color: "#888" }}>
-                <th style={th}>Player</th>
-                <th style={{ ...th, textAlign: "right" }}>+/−</th>
-                <th style={{ ...th, textAlign: "right" }}>ELO After</th>
-              </tr>
-            </thead>
-            <tbody>
-              {[...data.placements]
-                .sort((a, b) => b.elo_change - a.elo_change)
-                .map((pl: MatchPlacement) => (
-                  <tr key={pl.player} style={{ borderBottom: "1px solid #1a1a1a" }}>
-                    <td style={td}>
-                      <Link href={`/player/${encodeURIComponent(pl.player)}`} style={{ color: "#e8d5a3", textDecoration: "none" }}>
-                        {pl.player}
-                      </Link>
-                    </td>
-                    <td style={{ ...td, textAlign: "right", color: pl.elo_change >= 0 ? "#6f6" : "#f86" }}>
-                      {pl.elo_change >= 0 ? "+" : ""}{Math.round(pl.elo_change)}
-                    </td>
-                    <td style={{ ...td, textAlign: "right", fontWeight: 600 }}>
-                      {Math.round(pl.elo_after)}
-                    </td>
-                  </tr>
-                ))}
-            </tbody>
-          </table>
-        </div>
-
-        {/* Kill Feed */}
-        <div>
-          <h2 style={{ fontSize: "1rem", color: "#aaa", marginTop: 0 }}>Kill Feed</h2>
-          <div style={{ maxHeight: "480px", overflowY: "auto" }}>
-            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "0.8rem" }}>
+      <div className="stack-sm" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "1.5rem", marginTop: "1.5rem" }}>
+        {/* ELO changes */}
+        <section>
+          <h2 className="stat-lbl" style={{ textAlign: "left", marginBottom: "0.5rem" }}>ELO Changes</h2>
+          <div className="table-wrap">
+            <table className="data">
               <thead>
-                <tr style={{ borderBottom: "1px solid #333", color: "#888" }}>
-                  <th style={th}>Time</th>
-                  <th style={th}>Attacker</th>
-                  <th style={th}>Victim</th>
+                <tr>
+                  <th>Player</th>
+                  <th className="r">Δ</th>
+                  <th className="r">After</th>
+                </tr>
+              </thead>
+              <tbody>
+                {[...data.placements]
+                  .sort((a, b) => b.elo_change - a.elo_change)
+                  .map((pl: MatchPlacement) => (
+                    <tr key={pl.player}>
+                      <td>
+                        <Link href={`/player/${encodeURIComponent(pl.player)}`} className="link-gold">
+                          {pl.player}
+                        </Link>
+                      </td>
+                      <td className={`r ${pl.elo_change >= 0 ? "delta-pos" : "delta-neg"}`}>{signed(pl.elo_change)}</td>
+                      <td className="r" style={{ fontWeight: 600 }}>{Math.round(pl.elo_after)}</td>
+                    </tr>
+                  ))}
+                {data.placements.length === 0 && (
+                  <tr><td colSpan={3}><div className="empty">No placements.</div></td></tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        {/* Kill feed */}
+        <section>
+          <h2 className="stat-lbl" style={{ textAlign: "left", marginBottom: "0.5rem" }}>
+            Kill Feed <span className="faint num">({data.kills.length})</span>
+          </h2>
+          <div className="table-wrap" style={{ maxHeight: 520, overflowY: "auto" }}>
+            <table className="data">
+              <thead>
+                <tr>
+                  <th className="hide-sm">Time</th>
+                  <th>Attacker</th>
+                  <th>Victim</th>
                 </tr>
               </thead>
               <tbody>
                 {data.kills.map((k: MatchKill) => (
-                  <tr key={k.kill_order} style={{ borderBottom: "1px solid #111" }}>
-                    <td style={{ ...td, color: "#555", whiteSpace: "nowrap" }}>
-                      {new Date(k.timestamp).toLocaleTimeString()}
+                  <tr key={k.kill_order}>
+                    <td className="faint hide-sm num" style={{ whiteSpace: "nowrap" }}>
+                      {new Date(k.timestamp.replace(" ", "T")).toLocaleTimeString()}
                     </td>
-                    <td style={td}>
-                      <Link href={`/player/${encodeURIComponent(k.attacker)}`} style={{ color: "#7cf", textDecoration: "none" }}>
-                        {k.attacker}
-                      </Link>
+                    <td>
+                      <Link href={`/player/${encodeURIComponent(k.attacker)}`} className="link-blue">{k.attacker || "—"}</Link>
                     </td>
-                    <td style={td}>
-                      <Link href={`/player/${encodeURIComponent(k.victim)}`} style={{ color: "#f87", textDecoration: "none" }}>
-                        {k.victim}
-                      </Link>
+                    <td>
+                      <Link href={`/player/${encodeURIComponent(k.victim)}`} className="link-red">{k.victim || "—"}</Link>
                     </td>
                   </tr>
                 ))}
+                {data.kills.length === 0 && (
+                  <tr><td colSpan={3}><div className="empty">No kills recorded.</div></td></tr>
+                )}
               </tbody>
             </table>
           </div>
-        </div>
+        </section>
       </div>
     </>
   );
 }
-
-const th: React.CSSProperties = { padding: "6px 8px", fontWeight: 500, textAlign: "left" };
-const td: React.CSSProperties = { padding: "6px 8px" };

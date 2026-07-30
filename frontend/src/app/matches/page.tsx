@@ -3,74 +3,96 @@ import { api, Match } from "@/lib/api";
 
 export const revalidate = 60;
 
+function durationMin(start: string, end: string): number {
+  const a = new Date(start.replace(" ", "T")).getTime();
+  const b = new Date(end.replace(" ", "T")).getTime();
+  return Math.max(0, Math.round((b - a) / 60000));
+}
+
 export default async function MatchesPage({
   searchParams,
 }: {
   searchParams: { page?: string; streamer?: string };
 }) {
   const page = Math.max(1, parseInt(searchParams.page ?? "1", 10));
+  const streamer = searchParams.streamer;
   const limit = 50;
   const offset = (page - 1) * limit;
 
   let data;
   try {
-    data = await api.matches({ limit, offset, streamer: searchParams.streamer });
+    data = await api.matches({ limit, offset, streamer });
   } catch {
-    return <p style={{ color: "#f87" }}>Could not reach API.</p>;
+    return <div className="notice notice-err">Could not reach the API.</div>;
   }
 
   const totalPages = Math.max(1, Math.ceil(data.total / limit));
+  const q = (p: number) => `/matches?page=${p}${streamer ? `&streamer=${encodeURIComponent(streamer)}` : ""}`;
 
   return (
     <>
-      <div style={{ display: "flex", alignItems: "baseline", gap: "1rem", marginBottom: "1rem" }}>
-        <h1 style={{ margin: 0, fontSize: "1.4rem" }}>Matches</h1>
-        <span style={{ color: "#888", fontSize: "0.85rem" }}>{data.total} sessions</span>
+      <div className="page-head">
+        <h1 className="page-title">Matches</h1>
+        <span className="page-sub">{data.total.toLocaleString()} sessions</span>
+        {streamer && (
+          <>
+            <span className="spacer" />
+            <span className="badge badge-dim">
+              {streamer}
+              <Link href="/matches" className="muted" style={{ marginLeft: 6 }} aria-label="Clear streamer filter">✕</Link>
+            </span>
+          </>
+        )}
       </div>
 
-      <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "0.9rem" }}>
-        <thead>
-          <tr style={{ borderBottom: "1px solid #333", color: "#888", textAlign: "left" }}>
-            <th style={th}>Date</th>
-            <th style={th}>Streamer</th>
-            <th style={{ ...th, textAlign: "right" }}>Kills</th>
-            <th style={{ ...th, textAlign: "right" }}>Players</th>
-          </tr>
-        </thead>
-        <tbody>
-          {data.matches.map((m: Match) => (
-            <tr key={m.match_id} style={{ borderBottom: "1px solid #1a1a1a" }}>
-              <td style={td}>
-                <Link href={`/matches/${encodeURIComponent(m.match_id)}`} style={{ color: "#7cf", textDecoration: "none" }}>
-                  {new Date(m.start_time).toLocaleString()}
-                </Link>
-              </td>
-              <td style={{ ...td, color: "#e8d5a3" }}>{m.streamer}</td>
-              <td style={{ ...td, textAlign: "right" }}>{m.kill_count}</td>
-              <td style={{ ...td, textAlign: "right", color: "#aaa" }}>{m.players_observed}</td>
+      <div className="table-wrap">
+        <table className="data">
+          <thead>
+            <tr>
+              <th>Date</th>
+              <th>Streamer</th>
+              <th className="r hide-sm">Duration</th>
+              <th className="r">Kills</th>
+              <th className="r hide-sm">Players</th>
             </tr>
-          ))}
-        </tbody>
-      </table>
-
-      <div style={{ display: "flex", gap: "0.5rem", marginTop: "1.5rem", justifyContent: "center" }}>
-        {page > 1 && (
-          <Link href={`/matches?page=${page - 1}`} style={pageBtn}>← Prev</Link>
-        )}
-        <span style={{ padding: "4px 12px", color: "#888", fontSize: "0.85rem" }}>
-          Page {page} / {totalPages}
-        </span>
-        {page < totalPages && (
-          <Link href={`/matches?page=${page + 1}`} style={pageBtn}>Next →</Link>
-        )}
+          </thead>
+          <tbody>
+            {data.matches.map((m: Match) => (
+              <tr key={m.match_id}>
+                <td style={{ whiteSpace: "nowrap" }}>
+                  <Link href={`/matches/${encodeURIComponent(m.match_id)}`} className="link-blue">
+                    {new Date(m.start_time.replace(" ", "T")).toLocaleString()}
+                  </Link>
+                  {m.merged_from && (
+                    <span className="badge badge-gold" style={{ marginLeft: 8 }} title="Co-lobby streamers merged">
+                      merged
+                    </span>
+                  )}
+                </td>
+                <td>
+                  <Link href={`/matches?streamer=${encodeURIComponent(m.streamer)}`} className="link-gold">
+                    {m.streamer}
+                  </Link>
+                </td>
+                <td className="r hide-sm dim">{durationMin(m.start_time, m.end_time)}m</td>
+                <td className="r">{m.kill_count}</td>
+                <td className="r hide-sm dim">{m.players_observed}</td>
+              </tr>
+            ))}
+            {data.matches.length === 0 && (
+              <tr>
+                <td colSpan={5}><div className="empty">No matches{streamer ? ` for ${streamer}` : ""}.</div></td>
+              </tr>
+            )}
+          </tbody>
+        </table>
       </div>
+
+      <nav className="pager" aria-label="Pagination">
+        {page > 1 ? <Link href={q(page - 1)} className="btn">← Prev</Link> : <span className="btn" aria-disabled="true">← Prev</span>}
+        <span className="page-of num">Page {page} / {totalPages}</span>
+        {page < totalPages ? <Link href={q(page + 1)} className="btn">Next →</Link> : <span className="btn" aria-disabled="true">Next →</span>}
+      </nav>
     </>
   );
 }
-
-const th: React.CSSProperties = { padding: "6px 8px", fontWeight: 500 };
-const td: React.CSSProperties = { padding: "7px 8px" };
-const pageBtn: React.CSSProperties = {
-  padding: "4px 14px", borderRadius: 4, border: "1px solid #333",
-  color: "#ccc", textDecoration: "none", fontSize: "0.85rem", background: "#111",
-};
