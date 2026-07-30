@@ -41,7 +41,8 @@ export default async function PlayerPage({ params }: { params: { name: string } 
       </div>
 
       <div className="stat-row" style={{ margin: "1rem 0" }}>
-        <Stat label="ELO" value={Math.round(p.elo)} color={tier.color} />
+        <Stat label="ELO" value={Math.round(p.elo)} color={tier.color}
+              sub={p.rd != null ? `±${Math.round(p.rd)}` : undefined} />
         <Stat label="Peak" value={Math.round(p.peak_elo)} />
         <Stat label="Matches" value={p.matches_played} />
         <Stat label="Kills" value={p.total_kills} />
@@ -99,10 +100,13 @@ export default async function PlayerPage({ params }: { params: { name: string } 
   );
 }
 
-function Stat({ label, value, color }: { label: string; value: string | number; color?: string }) {
+function Stat({ label, value, color, sub }: { label: string; value: string | number; color?: string; sub?: string }) {
   return (
     <div className="stat">
-      <div className="stat-val num" style={color ? { color } : undefined}>{value}</div>
+      <div className="stat-val num" style={color ? { color } : undefined}>
+        {value}
+        {sub && <span className="faint" style={{ fontSize: "0.7rem", marginLeft: 4 }}>{sub}</span>}
+      </div>
       <div className="stat-lbl">{label}</div>
     </div>
   );

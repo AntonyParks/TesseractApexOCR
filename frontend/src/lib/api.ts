@@ -3,7 +3,9 @@ const BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8080";
 // Matches player_ratings table columns
 export interface PlayerRating {
   player: string;
-  elo: number;
+  elo: number; // Glicko-2 rating (mu)
+  rd?: number; // rating deviation (uncertainty); board ranks by conservative estimate mu - 2*rd
+  vol?: number;
   matches_played: number;
   total_kills: number;
   total_deaths: number;

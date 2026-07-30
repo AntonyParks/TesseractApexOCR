@@ -46,8 +46,9 @@ export default async function LeaderboardPage({
       </div>
 
       <p className="page-sub" style={{ marginTop: "-0.5rem", marginBottom: "1rem" }}>
-        Glicko-2 ratings reconstructed from streamers&apos; killfeeds. Ranked by conservative
-        estimate (rating minus uncertainty).
+        Glicko-2 ratings from streamers&apos; killfeeds, ranked by conservative estimate
+        (ELO − 2×uncertainty). A higher but less-proven ELO (bigger ±) can rank below a lower,
+        more-certain one — more games shrink the ±.
       </p>
 
       <div className="table-wrap">
@@ -77,8 +78,13 @@ export default async function LeaderboardPage({
                       {p.player}
                     </Link>
                   </td>
-                  <td className="r" style={{ fontWeight: 600, color: tier.color }}>
-                    {Math.round(p.elo)}
+                  <td className="r">
+                    <span style={{ fontWeight: 600, color: tier.color }}>{Math.round(p.elo)}</span>
+                    {p.rd != null && (
+                      <span className="faint num" style={{ fontSize: "0.7rem", marginLeft: 5 }}>
+                        ±{Math.round(p.rd)}
+                      </span>
+                    )}
                   </td>
                   <td className="r hide-sm dim">{p.matches_played}</td>
                   <td className="r hide-sm">{p.total_kills}</td>
