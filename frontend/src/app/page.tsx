@@ -22,8 +22,9 @@ export default function LeaderboardPage() {
   const [page, setPage] = useState(1);
 
   useEffect(() => {
+    // API caps limit at 1000; ~349 rated players today, so one fetch covers all.
     api
-      .rankings({ min_matches: 1, limit: 2000 })
+      .rankings({ min_matches: 1, limit: 1000 })
       .then((r) => setAll(r.players))
       .catch(() => setErr(true));
   }, []);
