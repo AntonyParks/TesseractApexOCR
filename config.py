@@ -479,6 +479,25 @@ SQUADS_MIN_FRAME_HEIGHT       = 900      # skip squads reads below this vertical
                                          # (verified: a 720p 'N SQUADS LEFT' reads as '81sobs LeRT'),
                                          # and a false decrement corrupts an ELO placement.
 
+# Observed match-boundary detection via screen-text (detect_game_state, bead 0ef). Piggybacks the
+# squads-left read: ONLY when read_squads_left returns None (i.e. between matches -- no in-match HUD)
+# does ocr.py run the screen-text 'begin' detector, so active-match frames pay zero extra OCR. When
+# a pre-drop screen ('SQUAD RANK DISTRIBUTION' / 'NOW SELECTING') is confirmed for
+# GAME_STATE_BEGIN_MIN_READS consecutive reads, a game_begin boundary is persisted to
+# killfeed.db match_boundaries. Log/persist-only for now; match_detector consumes it later (C5).
+GAME_STATE_TRACK_ENABLED       = True
+GAME_STATE_BEGIN_MIN_READS     = 2       # consecutive confirmations before committing a begin boundary
+                                         # (real begin screens persist minutes; kills a 1-frame blip)
+GAME_STATE_TRACK_INTERVAL_SECONDS = 30   # own cadence for the begin-screen OCR (independent of the 8s
+                                         # squads cadence): the screen persists minutes, so 30s still
+                                         # confirms in ~60s at MIN_READS=2 while ~4x cheaper in a lobby
+                                         # span (a select screen can last 20 min = ~600 reads at 8s).
+# Continuity heartbeat: even when the squads-left value doesn't CHANGE (steady at N for minutes),
+# persist a squads_read row this often so match_detector can distinguish "counter held across this
+# kill-lull -> ONE game" from "no reads at all". Without it the continuity trail has holes exactly
+# where segmentation needs it.
+SQUADS_READ_HEARTBEAT_SECONDS  = 60
+
 # ==================== V2 CONFIG ====================
 SAVE_CROPS = True                        # Enable crop saving during live capture
 CROP_OUTPUT_DIR = Path("crops")           # Root dir; streamer subdirs created automatically

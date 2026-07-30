@@ -223,6 +223,35 @@ CREATE INDEX IF NOT EXISTS idx_ev_timestamp  ON events(timestamp);
 CREATE INDEX IF NOT EXISTS idx_ev_attacker   ON events(attacker);
 CREATE INDEX IF NOT EXISTS idx_ev_victim     ON events(victim);
 CREATE INDEX IF NOT EXISTS idx_ev_source     ON events(source);
+
+-- Observed match-boundary / game-state signals (bead 0ef). Segmentation must come from OBSERVED
+-- game state, not a kill-time gap (any gap either shatters a real game across its kill-lulls or
+-- merges two back-to-back games). ocr.py writes these live; match_detector reads them to place
+-- boundaries. 'timestamp' is the SAME "%Y-%m-%d %H:%M:%S" local-time format as events.timestamp so
+-- the two can be joined on (streamer, time). Kinds:
+--   game_begin  : a pre-drop screen detected (detect_game_state) -> START of a new match, BEFORE its
+--                 first kill; the precise boundary. source='screen_text'.
+--   game_end    : best-effort squad-eliminated/placement screen (corroboration; the next game_begin
+--                 is the authoritative close). source='screen_text'.
+--   squads_reset: 'N SQUADS LEFT' jumped back up (new match) -- corroborates game_begin. source='squads'.
+--   squad_wipe  : squads-left decrement (a squad was eliminated; observed placement, bead hmz). source='squads'.
+--   squads_read : a committed squads-left value change -- the CONTINUITY trail so match_detector can
+--                 tell "squads ran continuously across this lull -> one game" from "no reads at all".
+CREATE TABLE IF NOT EXISTS match_boundaries (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    streamer      TEXT    NOT NULL DEFAULT '',
+    timestamp     TEXT    NOT NULL DEFAULT '',
+    kind          TEXT    NOT NULL DEFAULT '',
+    squads_before INTEGER,
+    squads_after  INTEGER,
+    players_left  INTEGER,
+    source        TEXT    DEFAULT '',
+    raw           TEXT    DEFAULT '',
+    created_at    INTEGER DEFAULT (strftime('%s','now'))
+);
+CREATE INDEX IF NOT EXISTS idx_mb_streamer ON match_boundaries(streamer);
+CREATE INDEX IF NOT EXISTS idx_mb_kind     ON match_boundaries(kind);
+CREATE INDEX IF NOT EXISTS idx_mb_ts       ON match_boundaries(timestamp);
 """
 
 _INSERT = """
@@ -472,6 +501,38 @@ def insert_event(
         conn.commit()
         if active_cluster is not None:
             active_cluster["id"] = cursor.lastrowid
+        return cursor.lastrowid
+
+
+def insert_boundary(
+    streamer: str,
+    timestamp: str,
+    kind: str,
+    squads_before: Optional[int] = None,
+    squads_after: Optional[int] = None,
+    players_left: Optional[int] = None,
+    source: str = "",
+    raw: str = "",
+    db_path: Optional[Path] = None,
+) -> int:
+    """Thread-safe insert of an observed game-state / match-boundary signal (bead 0ef).
+
+    No dedup/suppression -- these are already debounced by the caller (ocr.py emits one game_begin
+    per begin span, one squads_read per committed value change). `timestamp` must be the
+    "%Y-%m-%d %H:%M:%S" local-time string (same clock/format as events.timestamp) so match_detector
+    can join boundaries to kills. Returns the new row id.
+    """
+    from config import KILLFEED_DB_PATH
+    db = db_path or KILLFEED_DB_PATH
+    with _write_lock:
+        conn = _get_write_conn(db)
+        cursor = conn.execute(
+            "INSERT INTO match_boundaries "
+            "(streamer, timestamp, kind, squads_before, squads_after, players_left, source, raw) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (streamer, timestamp, kind, squads_before, squads_after, players_left, source, raw),
+        )
+        conn.commit()
         return cursor.lastrowid
 
 
