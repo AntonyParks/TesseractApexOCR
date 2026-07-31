@@ -41,12 +41,29 @@ _RE_WAITING  = re.compile(r"wa[il1]t[il1]n", re.I)        # [WAITIN]G FOR TURN
 # Guard: "DROPZONE" appears in both the (mangled) dropship banner and the (clean) select banner; too
 # unstable to anchor on alone, so it is NOT used -- the strips above are the reliable begin signal.
 
-# END screen (best-effort, NOT yet validated against captured exemplars -- the end/placement screens
-# are transient and none were in the boundary_frames sample; the state machine anchors "end" on the
-# NEXT begin + squads-reset, so these are corroboration only, gated in C4 before being trusted).
-_RE_ELIM     = re.compile(r"[e3]l[il1]m[il1]nat", re.I)   # YOUR SQUAD HAS BEEN [ELIMINAT]ED
+# END screen. Validated against a real captured exemplar (Absolussy 2026-07-31): the post-match
+# screen shows a red 'SQUAD ELIMINATED' banner + a faded 'PLACED #N' below it, and the killfeed model
+# OCRs the mid region as e.g. 'SQUAD ELIMINATEDPLACED #17' -- so both the banner AND the placement
+# integer read cleanly. _RE_ELIM detects the screen; extract_placement() parses the finish.
+_RE_ELIM     = re.compile(r"[e3]l[il1]m[il1]nat", re.I)   # SQUAD [ELIMINAT]ED
 _RE_CHAMPION = re.compile(r"champ[il1][o0]n", re.I)       # [CHAMPION] banner
 _RE_PLACED   = re.compile(r"#?\s*\d{1,2}\s*plac|plac[e3]d", re.I)  # "#7 PLACED" / "PLACED"
+
+# Placement integer from 'PLACED #N' / '#N PLACED' (either order; mangle-tolerant on PLACED; tolerates
+# a missing '#' and leading zeros). Only trusted when an end screen was detected (gated by the caller).
+_RE_PLACEMENT = re.compile(r"plac[e3]d?\s*#?\s*0*(\d{1,2})|#\s*0*(\d{1,2})\s*plac[e3]d?", re.I)
+
+
+def extract_placement(text):
+    """Parse the streamer's finishing placement (1..20) from an end-screen OCR string, else None.
+    A BR lobby is 20 squads, so a value outside 1..20 is a misread and rejected. Meaningful only on a
+    detected end/placement screen -- the caller gates on that so a stray '#17' elsewhere can't leak in.
+    """
+    m = _RE_PLACEMENT.search(text or "")
+    if not m:
+        return None
+    n = int(m.group(1) or m.group(2))
+    return n if 1 <= n <= 20 else None
 
 
 def _crop(frame, region):

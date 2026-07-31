@@ -34,7 +34,7 @@ from database import PlayerDatabase
 from detect_killfeed import detect_for_stream, detect_killfeed_from_frame, detect_content_x_bounds, open_stream, _get_frame_dimensions
 from detect_ranked import is_ranked_game
 from detect_squads import read_squads_left
-from detect_game_state import read_game_state
+from detect_game_state import read_game_state, extract_placement
 import rank_gate
 from parsers import parse_killfeed_line
 
@@ -1398,11 +1398,17 @@ class ChannelWorker(threading.Thread):
                     if os.environ.get("SQUADS_DEBUG"):
                         print(f"[SqDbg:{self.streamer}] game_begin persist error: {_e}")
             elif self._gs_pending == "end":
-                # best-effort corroboration; the next game_begin is the authoritative close
+                # Post-match SQUAD ELIMINATED / placement screen. Parse the OBSERVED finish ('PLACED
+                # #N') -- a direct reading, better than kill-order inference and covering the top
+                # placements the squads counter can't. Persisted for the rating engine (bead: observed
+                # placement). The next game_begin is still the authoritative segmentation close.
+                _placed = extract_placement(graw)
+                print(f"[GameState:{self.streamer}] end screen"
+                      f"{f' -> PLACED #{_placed}' if _placed else ''} (conf={gconf})")
                 try:
                     import db_log
                     db_log.insert_boundary(self.streamer, _gts, "game_end",
-                                           source="screen_text", raw=graw)
+                                           source="screen_text", raw=graw, placement=_placed)
                 except Exception:
                     pass
                 self._gs_pending = ""   # allow re-detection of a later end screen

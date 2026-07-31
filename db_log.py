@@ -245,6 +245,12 @@ CREATE TABLE IF NOT EXISTS match_boundaries (
     squads_before INTEGER,
     squads_after  INTEGER,
     players_left  INTEGER,
+    -- OBSERVED finishing placement (1..20) parsed from the post-match 'PLACED #N' screen on a
+    -- game_end row (detect_game_state.extract_placement). This is a direct reading of the streamer's
+    -- real finish -- far better than match_detector's kill-order inference -- and covers the TOP
+    -- placements the squads-left counter can't (the game hides squad counts near the end). NULL when
+    -- unknown. Fed to the rating engine later (bead: observed placement from summary screen).
+    placement     INTEGER,
     source        TEXT    DEFAULT '',
     raw           TEXT    DEFAULT '',
     created_at    INTEGER DEFAULT (strftime('%s','now'))
@@ -272,6 +278,10 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE events ADD COLUMN icon_vote TEXT NOT NULL DEFAULT ''")
     if "read_count" not in cols:
         conn.execute("ALTER TABLE events ADD COLUMN read_count INTEGER NOT NULL DEFAULT 1")
+    # match_boundaries.placement (bead: observed placement) -- table predates the column on live DBs.
+    mb = {r[1] for r in conn.execute("PRAGMA table_info(match_boundaries)")}
+    if mb and "placement" not in mb:
+        conn.execute("ALTER TABLE match_boundaries ADD COLUMN placement INTEGER")
 
 # ---------------------------------------------------------------------------
 # Connection management
@@ -513,6 +523,7 @@ def insert_boundary(
     players_left: Optional[int] = None,
     source: str = "",
     raw: str = "",
+    placement: Optional[int] = None,
     db_path: Optional[Path] = None,
 ) -> int:
     """Thread-safe insert of an observed game-state / match-boundary signal (bead 0ef).
@@ -528,9 +539,9 @@ def insert_boundary(
         conn = _get_write_conn(db)
         cursor = conn.execute(
             "INSERT INTO match_boundaries "
-            "(streamer, timestamp, kind, squads_before, squads_after, players_left, source, raw) "
-            "VALUES (?,?,?,?,?,?,?,?)",
-            (streamer, timestamp, kind, squads_before, squads_after, players_left, source, raw),
+            "(streamer, timestamp, kind, squads_before, squads_after, players_left, source, raw, placement) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            (streamer, timestamp, kind, squads_before, squads_after, players_left, source, raw, placement),
         )
         conn.commit()
         return cursor.lastrowid
