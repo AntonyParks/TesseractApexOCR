@@ -736,6 +736,8 @@ class ChannelWorker(threading.Thread):
         self._gs_pending_n: int = 0         # consecutive confirming reads
         self._gs_pending_ts: float = 0.0    # wall-clock when the current candidate state was FIRST seen
         self._in_begin: bool = False        # currently inside an emitted begin span (debounce latch)
+        self._gs_unknown_n: int = 0         # consecutive non-begin reads; clears _in_begin for streams
+                                            # with no squads signal (sub-900p) once the begin screen ends
         self._last_gamestate_read: float = 0.0   # throttle for the begin-screen OCR (own interval)
         self._last_squads_persist: float = 0.0   # throttle for the squads_read continuity heartbeat
 
@@ -1030,6 +1032,7 @@ class ChannelWorker(threading.Thread):
                             self._in_begin = False
                             self._gs_pending = ""
                             self._gs_pending_n = 0
+                            self._gs_unknown_n = 0
                             cur = self._squads_left
                             # Smoothing that survives event-triggered fast reads. squads-left is
                             # monotonically non-increasing within a match, so:
@@ -1122,59 +1125,18 @@ class ChannelWorker(threading.Thread):
                                 self._squads_pending = None
                                 self._squads_pending_n = 0
                                 self._squads_pending_ts = 0.0
-                        elif (GAME_STATE_TRACK_ENABLED
-                              and now - self._last_gamestate_read >= GAME_STATE_TRACK_INTERVAL_SECONDS):
-                            # squads HUD absent -> BETWEEN matches. Look for the pre-drop 'begin'
-                            # screen here (cheap: never runs during active play, and on its own ~30s
-                            # cadence). detect_game_state OCRs a few small regions; the begin screen
-                            # precedes the new game's first kill, so it dates the boundary before any
-                            # kills land in it.
-                            self._last_gamestate_read = now
-                            try:
-                                gstate, gconf, graw = read_game_state(
-                                    frame_bgra,
-                                    lambda reg: ocr_with_easyocr(preprocess_for_easyocr(reg)[0]),
-                                )
-                            except Exception as _e:
-                                gstate, gconf, graw = "unknown", 0, ""
-                                if os.environ.get("SQUADS_DEBUG"):
-                                    print(f"[SqDbg:{self.streamer}] game_state error: {_e}")
-                            # Confirmation smoothing: require GAME_STATE_BEGIN_MIN_READS consecutive
-                            # same non-unknown reads (a 1-frame anchor blip won't commit; a real begin
-                            # persists minutes). Anchor the boundary at FIRST sight of the run.
-                            if gstate != "unknown" and gstate == self._gs_pending:
-                                self._gs_pending_n += 1
-                            elif gstate != "unknown":
-                                self._gs_pending = gstate
-                                self._gs_pending_n = 1
-                                self._gs_pending_ts = now
-                            else:
-                                self._gs_pending = ""
-                                self._gs_pending_n = 0
-                            if self._gs_pending_n >= GAME_STATE_BEGIN_MIN_READS:
-                                _gts = time.strftime("%Y-%m-%d %H:%M:%S",
-                                                     time.localtime(self._gs_pending_ts or now))
-                                if self._gs_pending == "begin" and not self._in_begin:
-                                    self._in_begin = True   # latch: one game_begin per begin span
-                                    print(f"[GameState:{self.streamer}] begin screen -> new match "
-                                          f"boundary (conf={gconf})")
-                                    try:
-                                        import db_log
-                                        db_log.insert_boundary(self.streamer, _gts, "game_begin",
-                                                               source="screen_text", raw=graw)
-                                    except Exception as _e:
-                                        if os.environ.get("SQUADS_DEBUG"):
-                                            print(f"[SqDbg:{self.streamer}] game_begin persist error: {_e}")
-                                elif self._gs_pending == "end":
-                                    # best-effort corroboration; the next game_begin is the real close
-                                    try:
-                                        import db_log
-                                        db_log.insert_boundary(self.streamer, _gts, "game_end",
-                                                               source="screen_text", raw=graw)
-                                    except Exception:
-                                        pass
-                                    self._gs_pending = ""   # allow re-detection of a later end screen
-                                    self._gs_pending_n = 0
+                        elif GAME_STATE_TRACK_ENABLED:
+                            # squads HUD absent -> BETWEEN matches (for a >=900p stream). Look for the
+                            # pre-drop 'begin' screen (see _process_game_state; self-gated to ~30s).
+                            self._process_game_state(frame_bgra, now)
+                    elif (GAME_STATE_TRACK_ENABLED and _squads_lowres
+                          and fh_cur >= GAME_STATE_MIN_FRAME_HEIGHT):
+                        # Sub-900p widening (bead 0ef): the squads COUNTER is unreadable here so the
+                        # block above is skipped, but the large begin/end BANNERS still OCR fine -> run
+                        # the screen-text boundary detector anyway. No squads read to tell us in-match
+                        # vs between, so it runs every ~30s regardless; harmless during play (returns
+                        # 'unknown') and the sustained-unknown latch clear lets the NEXT begin re-fire.
+                        self._process_game_state(frame_bgra, now)
 
                     # Re-detect killfeed position on this frame
                     new_regions = detect_killfeed_from_frame(
@@ -1379,6 +1341,72 @@ class ChannelWorker(threading.Thread):
                 p.terminate()
             print(f"[{self.streamer}] Worker stopped. "
                   f"Crops saved: {self.crop_saver.saved}, skipped: {self.crop_saver.skipped} | Noise crops saved: {self.noise_crop_saver.saved}")
+
+    def _process_game_state(self, frame_bgra, now):
+        """Read the begin/end screen-text state (detect_game_state) and persist match boundaries
+        (bead 0ef). Self-gated to GAME_STATE_TRACK_INTERVAL_SECONDS. Called both for >=900p streams
+        when the squads read returned None (between matches) AND for sub-900p streams (no readable
+        squads counter) where the large begin/end banners are still legible.
+
+        Debounce: emit ONE game_begin per begin span. _in_begin latches on emit and clears either on
+        an in-match squads read (>=900p path, in the squads block) OR -- the only path for streams
+        with no squads signal -- after GAME_STATE_BEGIN_MIN_READS consecutive non-begin reads (the
+        begin screen has ended, so the match started and the NEXT begin should re-fire)."""
+        if now - self._last_gamestate_read < GAME_STATE_TRACK_INTERVAL_SECONDS:
+            return
+        self._last_gamestate_read = now
+        try:
+            gstate, gconf, graw = read_game_state(
+                frame_bgra,
+                lambda reg: ocr_with_easyocr(preprocess_for_easyocr(reg)[0]),
+            )
+        except Exception as _e:
+            gstate, gconf, graw = "unknown", 0, ""
+            if os.environ.get("SQUADS_DEBUG"):
+                print(f"[SqDbg:{self.streamer}] game_state error: {_e}")
+
+        # Sustained-unknown latch clear: once the begin screen has been gone for a couple reads the
+        # match has started -> allow the NEXT begin to re-fire (the only latch-clear for sub-900p).
+        if gstate == "unknown":
+            self._gs_unknown_n += 1
+            if self._gs_unknown_n >= GAME_STATE_BEGIN_MIN_READS:
+                self._in_begin = False
+        else:
+            self._gs_unknown_n = 0
+
+        # Confirmation smoothing: require GAME_STATE_BEGIN_MIN_READS consecutive same non-unknown reads
+        # (a 1-frame anchor blip won't commit; a real begin persists minutes). Anchor at FIRST sight.
+        if gstate != "unknown" and gstate == self._gs_pending:
+            self._gs_pending_n += 1
+        elif gstate != "unknown":
+            self._gs_pending = gstate
+            self._gs_pending_n = 1
+            self._gs_pending_ts = now
+        else:
+            self._gs_pending = ""
+            self._gs_pending_n = 0
+        if self._gs_pending_n >= GAME_STATE_BEGIN_MIN_READS:
+            _gts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self._gs_pending_ts or now))
+            if self._gs_pending == "begin" and not self._in_begin:
+                self._in_begin = True   # latch: one game_begin per begin span
+                print(f"[GameState:{self.streamer}] begin screen -> new match boundary (conf={gconf})")
+                try:
+                    import db_log
+                    db_log.insert_boundary(self.streamer, _gts, "game_begin",
+                                           source="screen_text", raw=graw)
+                except Exception as _e:
+                    if os.environ.get("SQUADS_DEBUG"):
+                        print(f"[SqDbg:{self.streamer}] game_begin persist error: {_e}")
+            elif self._gs_pending == "end":
+                # best-effort corroboration; the next game_begin is the authoritative close
+                try:
+                    import db_log
+                    db_log.insert_boundary(self.streamer, _gts, "game_end",
+                                           source="screen_text", raw=graw)
+                except Exception:
+                    pass
+                self._gs_pending = ""   # allow re-detection of a later end screen
+                self._gs_pending_n = 0
 
     def _write_events(self, completed_events: list):
         import db_log

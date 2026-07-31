@@ -492,6 +492,14 @@ GAME_STATE_TRACK_INTERVAL_SECONDS = 30   # own cadence for the begin-screen OCR 
                                          # squads cadence): the screen persists minutes, so 30s still
                                          # confirms in ~60s at MIN_READS=2 while ~4x cheaper in a lobby
                                          # span (a select screen can last 20 min = ~600 reads at 8s).
+GAME_STATE_MIN_FRAME_HEIGHT = 720        # min height for the begin/end SCREEN-text reads. Much lower
+                                         # than SQUADS_MIN_FRAME_HEIGHT (900): the squads COUNTER is a
+                                         # tiny HUD glyph that needs 900p, but the begin/end BANNERS
+                                         # ('SQUAD RANK DISTRIBUTION', 'NOW SELECTING') are large and
+                                         # OCR cleanly well below it (validated: crisp text + correct
+                                         # 'unknown' on a 1536x864 menu). Extends boundary coverage to
+                                         # the ~19% of streams that are sub-900p (which otherwise have
+                                         # NO signal and stay on the gap-90 fallback).
 # Continuity heartbeat: even when the squads-left value doesn't CHANGE (steady at N for minutes),
 # persist a squads_read row this often so match_detector can distinguish "counter held across this
 # kill-lull -> ONE game" from "no reads at all". Without it the continuity trail has holes exactly
@@ -513,9 +521,9 @@ CROP_PHASH_THRESHOLD = 8                  # Max Hamming distance to consider two
 # before designing one (OCR keyword search vs extending calibrate_zone.py's Claude vision
 # classifier -- undecided, see KNOWN_ISSUES.md / bd issue for match-boundary detection).
 SAVE_BOUNDARY_FRAMES = False                      # Master toggle for this capture step
-# Disabled 2026-07-11: the collection run (step 1) is complete — the gameplay-vs-not-gameplay binary
-# design was validated against the captured sample (see bd TesseractApexOCR-0ef). Re-enable only if a
-# fresh full-frame sample is needed (e.g. to train/eval the eventual vision classifier).
+# Re-enabled 2026-07-31 (bead 0ef end-screen work): collecting END / placement-summary screen
+# exemplars, which the earlier runs never caught (they're transient) -- needed to tune+validate the
+# end/placement detector in detect_game_state. TEMPORARY: disable + restart once enough are captured.
 BOUNDARY_FRAME_INTERVAL_SECONDS = 20              # Per-streamer cadence; keeps disk/volume bounded
 BOUNDARY_FRAME_DIR = Path("boundary_frames")      # Root dir; streamer subdirs created automatically
 
