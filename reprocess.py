@@ -187,6 +187,9 @@ def main():
     parser.add_argument("--dedupe",   action="store_true",
                         help="Merge near-duplicate player names after ELO processing")
     parser.add_argument("--force-csv",action="store_true", help="Force CSV source even if DB exists")
+    parser.add_argument("--no-boundaries", action="store_true",
+                        help="Ignore observed game-state boundaries (match_boundaries); force pure "
+                             "GAP_SECONDS segmentation. For A/B-ing the bead-0ef boundary mechanism.")
     args = parser.parse_args()
 
     # NOTE (bead TesseractApexOCR-6uj): a clean rebuild drop_db()s then repopulates elo.db IN PLACE,
@@ -205,8 +208,10 @@ def main():
         return
 
     if use_db:
-        print(f"Detecting matches from {args.db_log} (SQLite, gap={args.gap}s, min_kills={args.min_kills})...")
-        matches = detect_matches_from_db(args.db_log, gap_seconds=args.gap, min_kills=args.min_kills)
+        print(f"Detecting matches from {args.db_log} (SQLite, gap={args.gap}s, min_kills={args.min_kills}, "
+              f"boundaries={'off' if args.no_boundaries else 'on'})...")
+        matches = detect_matches_from_db(args.db_log, gap_seconds=args.gap, min_kills=args.min_kills,
+                                         use_boundaries=not args.no_boundaries)
     else:
         if not args.csv.exists():
             print(f"ERROR: Neither {args.db_log} nor {args.csv} found.")

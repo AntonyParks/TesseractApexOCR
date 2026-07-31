@@ -5,6 +5,7 @@ A gap of >GAP_SECONDS between consecutive Kill events from the same streamer
 signals a new match. Within a match, kill_order is assigned chronologically.
 """
 
+import bisect
 import csv
 import sqlite3
 from dataclasses import dataclass, field
@@ -14,10 +15,21 @@ from pathlib import Path
 from statistics import median
 from typing import Optional
 
-GAP_SECONDS = 90        # 1.5 minutes between matches
+GAP_SECONDS = 90        # 1.5 minutes between matches (FALLBACK only: used where no observed game-state
+                        # boundary exists -- sub-900p streams, unread windows. See _build_matches / bead
+                        # 0ef. It over-splits but never wrongly MERGES two games, the safe failure.)
 MIN_KILLS = 3           # discard matches shorter than this
 CONF_FLOOR = 0.5        # minimum victim_conf to participate in ELO
 LEGACY_CONF = 0.5       # assigned to rows without a confidence column
+
+# Observed match-boundary segmentation (bead 0ef, C5). ocr.py persists OCR'd game-state signals to
+# killfeed.db match_boundaries; here they OVERRIDE the blunt time-gap: cut at a game_begin (the
+# pre-drop screen, validated to precede the new match's first kill), and SUPPRESS a gap cut when the
+# squads-left HUD ran continuously across a lull (one game with a kill-lull). Only game_begin is used
+# as a cut -- squads_reset fires ~86s into the new match (would mis-place first kills) so it is NOT a
+# cut signal. All additive: no boundaries for a streamer/window -> pure GAP_SECONDS, unchanged.
+BOUNDARY_CONT_EDGE_SECONDS  = 90    # a squads_read must sit within this of BOTH lull edges to bridge it
+BOUNDARY_CONT_MAX_INTERREAD = 120   # and consecutive in-lull reads must be no further apart than this
 
 # Cross-streamer merge: two streamers in the same lobby each produce a match record of the
 # same real game (their feeds overlap wherever the same kills were visible to both). Merge
@@ -317,11 +329,16 @@ def detect_matches_from_db(
     db_path: Path,
     gap_seconds: int = GAP_SECONDS,
     min_kills: int = MIN_KILLS,
+    use_boundaries: bool = True,
 ) -> list[Match]:
     """Read Kill events from killfeed.db and group into match sessions.
 
     Only reads source='trocr' rows so Gemini corrections aren't double-counted.
     Returns a list of Match objects sorted chronologically by start_time.
+
+    use_boundaries=True (default) segments by observed game-state boundaries from match_boundaries
+    (bead 0ef) where they exist, falling back to GAP_SECONDS elsewhere. use_boundaries=False forces
+    pure gap segmentation (identical to the pre-0ef behavior) -- used to A/B the boundary mechanism.
     """
     if not db_path.exists():
         return []
@@ -357,6 +374,7 @@ def detect_matches_from_db(
         ORDER BY timestamp ASC
         """
     ).fetchall()
+    boundaries = _load_boundaries(conn) if use_boundaries else None
     conn.close()
 
     by_streamer: dict[str, list[tuple[datetime, dict]]] = {}
@@ -399,13 +417,80 @@ def detect_matches_from_db(
             "_fp": True,
         }))
 
-    return _build_matches(by_streamer, gap_seconds, min_kills)
+    return _build_matches(by_streamer, gap_seconds, min_kills, boundaries=boundaries)
+
+
+def _load_boundaries(conn: sqlite3.Connection) -> dict:
+    """Read observed game-state signals from match_boundaries (bead 0ef, C5).
+
+    Returns {streamer: {'cuts': [datetime], 'rt': [datetime], 'rv': [int|None]}} where:
+      cuts = game_begin timestamps -- the validated new-match boundary (precedes first kill).
+      rt/rv = squads_read continuity trail (times + squads-left values) proving the HUD was present.
+    Table absent (pre-0ef DB) -> {} so the caller falls back to pure GAP_SECONDS.
+    """
+    out: dict = {}
+    try:
+        rows = conn.execute(
+            "SELECT streamer, timestamp, kind, squads_after FROM match_boundaries "
+            "WHERE kind IN ('game_begin', 'squads_read') ORDER BY timestamp ASC"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return out
+    for streamer, ts_str, kind, sq in rows:
+        t = _parse_ts(ts_str)
+        if not t:
+            continue
+        d = out.setdefault(streamer, {"cuts": [], "rt": [], "rv": []})
+        if kind == "game_begin":
+            d["cuts"].append(t)
+        else:
+            d["rt"].append(t)
+            d["rv"].append(sq)
+    return out
+
+
+def _game_begin_between(cuts: list, prev: datetime, ts: datetime) -> bool:
+    """True if an observed game_begin falls in (prev, ts] -- a new match started here."""
+    if not cuts:
+        return False
+    i = bisect.bisect_right(cuts, prev)
+    return i < len(cuts) and cuts[i] <= ts
+
+
+def _squads_span_continuous(rt: list, rv: list, prev: datetime, ts: datetime) -> bool:
+    """True if squads_read rows show the squads HUD was CONTINUOUSLY present across the lull (prev, ts)
+    -- i.e. the stream was in ONE active match through a kill-lull, so a gap cut should be suppressed.
+
+    Guards against a false merge (one stray heartbeat read spanning a real between-match gap): requires
+    reads to reach BOTH lull edges (within BOUNDARY_CONT_EDGE_SECONDS), be densely spaced
+    (<= BOUNDARY_CONT_MAX_INTERREAD apart), and be non-increasing (squads-left only drops within a
+    match; a tiny +1 OCR up-jitter is tolerated). A single mid-lull read proves nothing -> no suppress.
+    """
+    if not rt:
+        return False
+    i = bisect.bisect_right(rt, prev)
+    it, iv = [], []
+    while i < len(rt) and rt[i] < ts:
+        it.append(rt[i]); iv.append(rv[i]); i += 1
+    if len(it) < 2:
+        return False
+    if (it[0] - prev).total_seconds() > BOUNDARY_CONT_EDGE_SECONDS:
+        return False
+    if (ts - it[-1]).total_seconds() > BOUNDARY_CONT_EDGE_SECONDS:
+        return False
+    for k in range(1, len(it)):
+        if (it[k] - it[k - 1]).total_seconds() > BOUNDARY_CONT_MAX_INTERREAD:
+            return False
+        if iv[k] is not None and iv[k - 1] is not None and iv[k] > iv[k - 1] + 1:
+            return False
+    return True
 
 
 def _build_matches(
     by_streamer: dict,
     gap_seconds: int,
     min_kills: int,
+    boundaries: Optional[dict] = None,
 ) -> list[Match]:
     """Shared match-building logic from a by_streamer dict.
 
@@ -422,6 +507,10 @@ def _build_matches(
 
     for streamer, events in by_streamer.items():
         events.sort(key=lambda x: x[0])
+        b = (boundaries or {}).get(streamer)
+        cuts = b["cuts"] if b else []          # observed game_begin boundaries for this streamer
+        rt   = b["rt"]   if b else []          # squads_read continuity times
+        rv   = b["rv"]   if b else []          # squads_read continuity values
         current_events: list[tuple[datetime, dict]] = []
 
         def _flush(event_chunk: list[tuple[datetime, dict]]) -> None:
@@ -459,9 +548,19 @@ def _build_matches(
                 ))
 
         for ts, data in events:
-            if current_events and (ts - current_events[-1][0]).total_seconds() > gap_seconds:
-                _flush(current_events)
-                current_events = []
+            if current_events:
+                prev = current_events[-1][0]
+                if _game_begin_between(cuts, prev, ts):
+                    # Observed new-match boundary -> cut here even if the gap didn't fire (splits
+                    # two back-to-back games the gap would have merged).
+                    _flush(current_events)
+                    current_events = []
+                elif (ts - prev).total_seconds() > gap_seconds:
+                    # The blunt gap wants to cut. Suppress it only if the squads HUD ran continuously
+                    # across the lull (one game with a kill-lull); otherwise fall back to the gap cut.
+                    if not _squads_span_continuous(rt, rv, prev, ts):
+                        _flush(current_events)
+                        current_events = []
             current_events.append((ts, data))
         _flush(current_events)
 
