@@ -47,7 +47,10 @@ _RE_WAITING  = re.compile(r"wa[il1]t[il1]n", re.I)        # [WAITIN]G FOR TURN
 # integer read cleanly. _RE_ELIM detects the screen; extract_placement() parses the finish.
 _RE_ELIM     = re.compile(r"[e3]l[il1]m[il1]nat", re.I)   # SQUAD [ELIMINAT]ED
 _RE_CHAMPION = re.compile(r"champ[il1][o0]n", re.I)       # [CHAMPION] banner
-_RE_PLACED   = re.compile(r"#?\s*\d{1,2}\s*plac|plac[e3]d", re.I)  # "#7 PLACED" / "PLACED"
+# Require "PLAC(E/3)D" WITH the trailing d, not a bare "plac": a bare 'plac' + digit matched POI /
+# map text ('R2 Place Rift Exit' -> '2 Place') and fired spurious game_end rows. The real screen
+# always shows 'PLACED'. Verified still matches 'SQUAD ELIMINATEDPLACED #17' and 'PLACED #3'.
+_RE_PLACED   = re.compile(r"plac[e3]d", re.I)
 
 # Placement integer from 'PLACED #N' / '#N PLACED' (either order; mangle-tolerant on PLACED; tolerates
 # a missing '#' and leading zeros). Only trusted when an end screen was detected (gated by the caller).
