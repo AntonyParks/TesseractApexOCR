@@ -449,6 +449,74 @@ def _load_boundaries(conn: sqlite3.Connection) -> dict:
     return out
 
 
+# ---------------------------------------------------------------------------
+# Observed placement from squads-left squad-wipe correlation (bead hmz)
+# ---------------------------------------------------------------------------
+_WIPE_ELIM_LOOKBACK  = 12   # the squads-left decrement commits a few s AFTER its causing elim(s)
+_WIPE_ELIM_LOOKAHEAD = 8
+
+
+def load_squad_wipes(db_path: Path) -> dict:
+    """{streamer: sorted [(datetime, squads_before, drop)]} from match_boundaries squad_wipe rows
+    (bead hmz). A squad wiped when N squads remained placed ~#N (= squads_before). Empty dict when
+    the table or rows are absent (pre-0ef DB) so callers no-op."""
+    out: dict = {}
+    if not db_path.exists():
+        return out
+    conn = sqlite3.connect(str(db_path))
+    try:
+        rows = conn.execute(
+            "SELECT streamer, timestamp, squads_before, squads_after FROM match_boundaries "
+            "WHERE kind='squad_wipe' AND squads_before IS NOT NULL AND squads_after IS NOT NULL "
+            "ORDER BY timestamp ASC"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        conn.close()
+        return out
+    conn.close()
+    for streamer, ts_str, sb, sa in rows:
+        t = _parse_ts(ts_str)
+        if t and sb > sa:
+            out.setdefault(streamer, []).append((t, sb, sb - sa))
+    return out
+
+
+def correlate_placements(match: "Match", wipes: list) -> dict:
+    """Attribute OBSERVED squad placement (#N of ~20) to a match's victims from squads-left squad-wipe
+    boundaries (bead hmz). A wipe of `drop` squads at time T when `squads_before`=N remained means
+    those squads placed ~#N..#(N-drop+1); attribute #N to the victims eliminated just before T.
+
+    wipes: this streamer's sorted [(datetime, squads_before, drop)] (from load_squad_wipes).
+    Precision guards (advisor): SKIP drop>=3 (a big jump is missed reads, not a real simultaneous
+    wipe -- unattributable); cap attributed victims at drop*3 (a squad is 3 players), nearest the
+    wipe. Returns {victim_name: placement}. This is OPPONENT-facing ground-truth DATA -- callers
+    persist it for display/analysis; it does NOT feed ELO scoring (measured: no within-match lever,
+    victims are already ordered by kill_order -- see bd memory placement-into-elo-no-lever).
+    """
+    out: dict = {}
+    if not wipes:
+        return out
+    lo = match.start_time - timedelta(seconds=30)
+    hi = match.end_time + timedelta(seconds=30)
+    for wt, sb, drop in wipes:
+        if wt < lo or wt > hi or drop >= 3:
+            continue
+        # elims nearest the wipe, in the [LOOKAHEAD after .. LOOKBACK before] window (elims precede
+        # the visible squads decrement), capped at drop*3 players.
+        near = sorted(
+            (((wt - k.timestamp).total_seconds(), k) for k in match.kills if k.victim),
+            key=lambda x: abs(x[0]),
+        )
+        cnt = 0
+        for dt, k in near:
+            if -_WIPE_ELIM_LOOKAHEAD <= dt <= _WIPE_ELIM_LOOKBACK:
+                out.setdefault(k.victim, sb)   # nearest wipe wins; don't overwrite
+                cnt += 1
+                if cnt >= drop * 3:
+                    break
+    return out
+
+
 def _game_begin_between(cuts: list, prev: datetime, ts: datetime) -> bool:
     """True if an observed game_begin falls in (prev, ts] -- a new match started here."""
     if not cuts:

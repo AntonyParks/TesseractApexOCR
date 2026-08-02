@@ -14,14 +14,15 @@ Rating model:
 
 import re
 from pathlib import Path
+from typing import Optional
 
 import glicko
-from config import APEX_LEGENDS_CANONICAL, COMMON_WORDS, PLAYER_NAME_MIN_LENGTH, PLAYER_NAME_MAX_DIGIT_RATIO
+from config import APEX_LEGENDS_CANONICAL, COMMON_WORDS, PLAYER_NAME_MIN_LENGTH, PLAYER_NAME_MAX_DIGIT_RATIO, KILLFEED_DB_PATH
 from elo_db import (
     ELO_DB_PATH, get_player_rating, update_player_rating,
     upsert_match, upsert_match_kills, upsert_placement,
 )
-from match_detector import Match, get_player_survival
+from match_detector import Match, get_player_survival, load_squad_wipes, correlate_placements
 
 STARTING_ELO = glicko.RATING0
 ELO_FLOOR = 100.0
@@ -76,7 +77,8 @@ def _get_or_default(player: str, ratings_cache: dict, db_path: Path) -> dict:
     return ratings_cache[player]
 
 
-def process_match(match: Match, ratings_cache: dict, db_path: Path = ELO_DB_PATH) -> dict:
+def process_match(match: Match, ratings_cache: dict, db_path: Path = ELO_DB_PATH,
+                  observed_placements: Optional[dict] = None) -> dict:
     """Calculate pairwise ELO updates for one match.
 
     Returns a dict of {player: new_elo} for all affected players.
@@ -230,6 +232,7 @@ def process_match(match: Match, ratings_cache: dict, db_path: Path = ELO_DB_PATH
                 elo_before=elo_before,
                 elo_after=elo_after,
                 survived=1 if player in attacker_only else 0,
+                observed_placement=(observed_placements or {}).get(player),
                 path=db_path,
             )
 
@@ -348,10 +351,19 @@ def batch_reprocess(matches: list[Match], db_path: Path = ELO_DB_PATH) -> dict:
     """
     ratings_cache: dict[str, dict] = {}
 
+    # Observed squad placements from squads-left squad-wipe correlation (bead hmz), loaded once.
+    # Attributed per-match to opponents and persisted as DATA on match_placements -- does not affect
+    # the ELO update below (see placement-into-elo-no-lever).
+    squad_wipes = load_squad_wipes(KILLFEED_DB_PATH)
+    n_placed = 0
+
     for i, match in enumerate(matches, 1):
-        process_match(match, ratings_cache, db_path)
+        obs = correlate_placements(match, squad_wipes.get(match.streamer, []))
+        n_placed += len(obs)
+        process_match(match, ratings_cache, db_path, observed_placements=obs)
         if i % 10 == 0 or i == len(matches):
             print(f"  Processed {i}/{len(matches)} matches...")
+    print(f"  Observed placements attributed (squads-left correlation): {n_placed}")
 
     # Persist all ratings to DB
     print(f"  Writing {len(ratings_cache)} player ratings to DB...")

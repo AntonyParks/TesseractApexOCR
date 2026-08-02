@@ -46,6 +46,11 @@ CREATE TABLE IF NOT EXISTS match_placements (
     player         TEXT NOT NULL,
     kill_order_out INTEGER NOT NULL,
     survived       INTEGER NOT NULL DEFAULT 0,
+    -- OBSERVED absolute squad placement (#N of ~20) from squads-left squad-wipe correlation (bead
+    -- hmz): a killfeed squad-wipe when N squads remained means those victims placed ~#N. NULL when
+    -- unobserved. Ground-truth DATA for display/analysis -- it does NOT drive the ELO update (the
+    -- within-match survival order is already set by kill_order; see placement-into-elo-no-lever).
+    observed_placement INTEGER,
     elo_before     REAL NOT NULL,
     elo_after      REAL NOT NULL,
     elo_change     REAL NOT NULL,
@@ -148,17 +153,19 @@ def upsert_match_kills(kills: list[dict], path: Path = ELO_DB_PATH) -> None:
 
 def upsert_placement(match_id: str, player: str, kill_order_out: int,
                      elo_before: float, elo_after: float, survived: int = 0,
+                     observed_placement: Optional[int] = None,
                      path: Path = ELO_DB_PATH) -> None:
     """survived=1 means the player was never (definitively) eliminated on stream this
     match; kill_order_out is then their survival FLOOR (last kill they were seen making),
-    not an elimination position."""
+    not an elimination position. observed_placement is the OBSERVED absolute squad finish
+    (#N of ~20) from squads-left correlation (bead hmz), or None -- data only, not scored."""
     elo_change = elo_after - elo_before
     with get_conn(path) as conn:
         conn.execute("""
             INSERT OR REPLACE INTO match_placements
-                (match_id, player, kill_order_out, survived, elo_before, elo_after, elo_change)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        """, (match_id, player, kill_order_out, survived, elo_before, elo_after, elo_change))
+                (match_id, player, kill_order_out, survived, observed_placement, elo_before, elo_after, elo_change)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (match_id, player, kill_order_out, survived, observed_placement, elo_before, elo_after, elo_change))
 
 
 def update_player_rating(player: str, elo: float, matches_played: int,
