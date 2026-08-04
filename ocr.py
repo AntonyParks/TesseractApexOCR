@@ -1460,8 +1460,8 @@ class ChannelWorker(threading.Thread):
 
         if not is_end:
             self._end_absent_n += 1
-            if self._end_absent_n >= GAME_STATE_END_MIN_READS:
-                self._in_end = False        # end span over -> allow the NEXT end screen to fire
+            if self._end_absent_n >= 2:      # require 2 absent reads to clear (a single dropped read
+                self._in_end = False         # must not clear the latch and let a re-emit through)
                 self._end_pending_n = 0
             return
 

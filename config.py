@@ -497,7 +497,13 @@ GAME_STATE_END_INTERVAL_SECONDS = 10     # cadence for the post-match SUMMARY en
                                          # the streamer may still be spectating, squads readable) so it
                                          # needs its own throttle. Tighter than the begin cadence (30s):
                                          # a fast requeue can leave the summary up only a few seconds.
-GAME_STATE_END_MIN_READS       = 2       # consecutive confirmations before persisting a game_end
+GAME_STATE_END_MIN_READS       = 1       # confirmations before persisting a game_end. 1 is safe here:
+                                         # the two-stage read (bottom-bar gate + >=2 of 6 anchors) is a
+                                         # 5-anchor-strong signal on the real screen and 0 mid-game, and
+                                         # the _in_end latch prevents duplicates. Waiting for 2 reads
+                                         # (~20s at the 10s cadence) would miss fast-requeue wins -- the
+                                         # exact case this work targets. Latch still needs 2 ABSENT reads
+                                         # to clear, so a single dropped read can't cause a re-emit.
 GAME_STATE_MIN_FRAME_HEIGHT = 720        # min height for the begin/end SCREEN-text reads. Much lower
                                          # than SQUADS_MIN_FRAME_HEIGHT (900): the squads COUNTER is a
                                          # tiny HUD glyph that needs 900p, but the begin/end BANNERS

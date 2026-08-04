@@ -73,15 +73,27 @@ _R_RANKED = (0.33, 0.13, 0.60, 0.31)   # RANKED ... Ranked Points (Lost)
 _R_BOTBAR = (0.50, 0.95, 1.00, 1.00)   # ... Return to Lobby ... Proceed ... Open Menu
 _R_PLACE  = (0.64, 0.48, 0.95, 0.78)   # MATCH PLACEMENT / Placement <N>  (best-effort; may be webcam-occluded)
 
+# Confirmation anchors (>=2 required). Deliberately EXCLUDES 'Open Menu': that appears on the spectate
+# bottom bar too, so counting it would let spectate (which also shows 'Return to Lobby') reach 2 and
+# false-fire. 'Open Menu' is used only as a cheap stage-1 gate below, never as a confirmation anchor.
 _RE_EXPERIENCE = re.compile(r"[e3]xp[e3]r[il1][e3]nc", re.I)   # EXPERIENCE
 _RE_PASSES     = re.compile(r"pass[e3]s", re.I)                # PASSES
 _RE_RECAP      = re.compile(r"r[e3]cap", re.I)                 # DEATH RECAP
 _RE_RETLOBBY   = re.compile(r"r[e3]turn\s*t[o0]\s*l[o0]bby", re.I)  # Return to Lobby (also on spectate)
 _RE_RANKEDPTS  = re.compile(r"rank[e3]d\s*p[o0][il1]nt", re.I) # Ranked Points
 _RE_COMBATRP   = re.compile(r"c[o0]mbat\s*rp", re.I)          # Combat RP
+_CONFIRM_ANCHORS = (_RE_EXPERIENCE, _RE_PASSES, _RE_RECAP, _RE_RETLOBBY, _RE_RANKEDPTS, _RE_COMBATRP)
 
-# Placement on the summary screen: a 'Placement' label followed by an integer, or a lone '#N'.
-_RE_SUMMARY_PLACE = re.compile(r"plac[e3]m[e3]nt\s*#?\s*0*(\d{1,2})|#\s*0*(\d{1,2})", re.I)
+# Stage-1 gate (bottom action bar): the post-match summary AND the death-spectate screen both show
+# 'Return to Lobby' / 'Open Menu' there; active gameplay does not. Cheap 1-region pre-check so the
+# expensive 3-region confirm only runs on post-death frames, not every gameplay frame.
+_RE_OPENMENU = re.compile(r"[o0]p[e3]n\s*m[e3]nu", re.I)
+
+# Placement on the summary screen: REQUIRE the 'Placement' label + integer. A bare '#N' is NOT accepted
+# -- the right side of the frame carries rank overlays ('MASTER #819', 'APEX PREDATOR #132') and a
+# stray '#12'-shaped rank would otherwise persist as a false finish (cf. the old _RE_PLACED 'R2 Place'
+# bug). An unvalidated/occluded region now yields None instead of a plausible-looking wrong integer.
+_RE_SUMMARY_PLACE = re.compile(r"plac[e3]m[e3]nt\s*#?\s*0*(\d{1,2})", re.I)
 
 
 def _extract_summary_placement(text):
@@ -89,32 +101,34 @@ def _extract_summary_placement(text):
     m = _RE_SUMMARY_PLACE.search(text or "")
     if not m:
         return None
-    n = int(m.group(1) or m.group(2))
+    n = int(m.group(1))
     return n if 1 <= n <= 20 else None
 
 
 def read_end_screen(frame_bgra, ocr_region):
     """Detect the post-match SUMMARY/EXPERIENCE end screen. Returns (is_end, hits, raw, placement).
 
-    is_end     True when >=2 distinct end-screen anchors match (robust against a lone stray word).
-    hits       number of distinct anchors matched (strength).
+    is_end     True when >=2 distinct confirmation anchors match (robust against a lone stray word).
+    hits       number of distinct confirmation anchors matched (strength).
     raw        the concatenated OCR text that drove the decision (logging/debug).
     placement  best-effort finishing placement 1..20 from the MATCH PLACEMENT region, else None.
 
     Runs regardless of the squads-read state: this screen appears while the streamer may still be in a
     death-spectate (squads counter readable), which is exactly when the squads-gated begin/end path is
-    skipped.
+    skipped. Two-stage to bound cost: a cheap bottom-bar pre-check gates the 3-region confirm so active
+    gameplay (which never shows 'Return to Lobby'/'Open Menu') pays only one region.
     """
     if frame_bgra is None or frame_bgra.size == 0:
         return False, 0, "", None
+    # Stage 1: bottom action bar -- present on summary AND spectate, absent in gameplay.
+    botr = ocr_region(_crop(frame_bgra, _R_BOTBAR))
+    if not (_RE_RETLOBBY.search(botr) or _RE_OPENMENU.search(botr)):
+        return False, 0, botr.strip()[:200], None
+    # Stage 2: confirm the SUMMARY screen specifically (spectate shows the bar but none of these).
     tabs = ocr_region(_crop(frame_bgra, _R_TABS))
     rank = ocr_region(_crop(frame_bgra, _R_RANKED))
-    botr = ocr_region(_crop(frame_bgra, _R_BOTBAR))
     blob = " | ".join(t.strip() for t in (tabs, rank, botr) if t.strip())
-    hits = 0
-    for rx in (_RE_EXPERIENCE, _RE_PASSES, _RE_RECAP, _RE_RETLOBBY, _RE_RANKEDPTS, _RE_COMBATRP):
-        if rx.search(blob):
-            hits += 1
+    hits = sum(bool(rx.search(blob)) for rx in _CONFIRM_ANCHORS)
     if hits < 2:
         return False, hits, blob[:200], None
     placement = _extract_summary_placement(ocr_region(_crop(frame_bgra, _R_PLACE)))
