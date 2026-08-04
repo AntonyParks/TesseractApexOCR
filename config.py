@@ -554,6 +554,15 @@ ENDGAME_BURST_SECONDS           = 120              # capture window length after
 ENDGAME_BURST_INTERVAL_SECONDS  = 2.5              # per-frame cadence within the burst (catch transients)
 ENDGAME_BURST_DIR = Path("endgame_frames")         # Root dir; streamer subdirs created automatically
 
+# Save the exact frame when the SUMMARY end-screen detector fires (bead 0ef). The death-recap/summary
+# screen carries the streamer's OWN placement + K/A/RP for EVERY game (win or loss), but it's shown
+# only briefly before the streamer flips to the LIVE/spectate tab, so the low-squads burst usually
+# misses it. Capturing at detection time guarantees a real recap frame per game_end -- needed to
+# validate/tune the MATCH PLACEMENT read region (often webcam-occluded on the right). TEMPORARY
+# collection toggle; disable once the placement region is validated across streamers.
+SAVE_END_SCREEN_FRAMES = True
+END_SCREEN_FRAME_DIR = Path("endgame_frames/_recap")  # flat dir: <streamer>_<epoch>.jpg
+
 # ==================== EASYOCR ====================
 USE_EASYOCR = True                       # Use EasyOCR (CRAFT + CRNN) as the primary local OCR engine
 EASYOCR_LANGUAGES = ['en']               # Languages for EasyOCR reader (add 'ko', 'ja' if needed)

@@ -1467,6 +1467,14 @@ class ChannelWorker(threading.Thread):
 
         # An end screen is present. Confirm over MIN_READS to reject a 1-frame blip; anchor at first sight.
         self._end_absent_n = 0
+        # Save the recap frame for placement-region validation (the summary screen is up right now).
+        if SAVE_END_SCREEN_FRAMES:
+            try:
+                END_SCREEN_FRAME_DIR.mkdir(parents=True, exist_ok=True)
+                cv2.imwrite(str(END_SCREEN_FRAME_DIR / f"{self.streamer}_{int(now)}.jpg"),
+                            cv2.cvtColor(frame_bgra, cv2.COLOR_BGRA2BGR))
+            except Exception:
+                pass
         if self._end_pending_n == 0:
             self._end_pending_ts = now
         self._end_pending_n += 1
