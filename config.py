@@ -40,6 +40,13 @@ TWITCH_CHANNELS = {
     "shivfps":    "ShivFPS",
 }
 STREAM_QUALITY = "best"          # streamlink quality: "best", "1080p60", "720p60"
+# Decode-side frame decimation (2026-08-04): the pipeline only OCRs ~2 fps but the worker THREADS were
+# decoding every 60 fps frame in-process (GIL-bound), which starved throughput to ~0.05 fps/worker
+# (measured). Push an 'fps' filter into the ffmpeg subprocess so the 60->N fps decode happens OUT of
+# the Python process (one ffmpeg per stream, real parallelism) and Python only ever receives N fps.
+# N=2 matches FRAME_PROCESS_INTERVAL (0.5s) and the single shared-reader OCR ceiling (~13 readtext/s
+# / 6 streams ~= 2/stream). Set 0 to disable (revert to `-c copy`, in-process 60 fps decode).
+STREAM_DECODE_FPS = 2
 FRAME_PROCESS_INTERVAL = 0.5     # seconds between processed frames per channel.
 # Restored 1.0->0.5 (2026-07-15) after the GPU CRAFT detector port (EASYOCR_DETECTOR_DML, bead hy2)
 # cut per-line OCR ~305->~65ms. Measured (scratchpad/throughput_harness.py, DML detector): 0.5s now

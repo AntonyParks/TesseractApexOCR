@@ -84,9 +84,24 @@ def open_stream(username: str, quality: str | None = None
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
     )
+    # Decode-side decimation (config.STREAM_DECODE_FPS): when set, ffmpeg DECODES the 60 fps stream and
+    # drops it to N fps here -- moving the heavy decode OUT of the GIL-bound Python worker process and
+    # into this per-stream ffmpeg subprocess, so Python only ever receives ~N fps. A cheap ultrafast
+    # re-encode keeps the output as mpegts (PyAV reads it unchanged). STREAM_DECODE_FPS=0 -> legacy
+    # `-c copy` remux (no decode here; Python decodes all 60 fps -- the old throughput bottleneck).
+    try:
+        from config import STREAM_DECODE_FPS as _DEC_FPS
+    except Exception:
+        _DEC_FPS = 0
+    if _DEC_FPS and _DEC_FPS > 0:
+        ff_args = ["ffmpeg", "-i", "pipe:0", "-vf", f"fps={_DEC_FPS}",
+                   "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+                   "-f", "mpegts", "pipe:1", "-loglevel", "error"]
+    else:
+        ff_args = ["ffmpeg", "-i", "pipe:0", "-c", "copy", "-f", "mpegts", "pipe:1",
+                   "-loglevel", "error"]
     ff_proc = subprocess.Popen(
-        ["ffmpeg", "-i", "pipe:0", "-c", "copy", "-f", "mpegts", "pipe:1",
-         "-loglevel", "error"],
+        ff_args,
         stdin=sl_proc.stdout,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
