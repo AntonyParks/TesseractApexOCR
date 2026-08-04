@@ -56,6 +56,70 @@ _RE_PLACED   = re.compile(r"plac[e3]d", re.I)
 # a missing '#' and leading zeros). Only trusted when an end screen was detected (gated by the caller).
 _RE_PLACEMENT = re.compile(r"plac[e3]d?\s*#?\s*0*(\d{1,2})|#\s*0*(\d{1,2})\s*plac[e3]d?", re.I)
 
+# ---------------------------------------------------------------------------
+# POST-MATCH SUMMARY / EXPERIENCE end screen (bead 0ef, validated 2026-08-04).
+# The REAL end-of-game screen is the RP-breakdown summary, not the transient 'SQUAD ELIMINATED'
+# banner the earlier _R_MIDBAN detector hunted (which almost never caught anything). Captured
+# endgame frames + production-model OCR confirmed this screen reads crisply:
+#   tab row      -> 'DEATH RECAP <GUN_ICON> SUMMARY <GUN_ICON> EXPERIENCE <GUN_ICON> PASSES'
+#   ranked block -> 'RANKED ... Ranked Points Lost'   (or 'Ranked Points' on a win)
+#   bottom bar   -> 'SPACE Proceed <GUN_ICON> TAB Return to Lobby <GUN_ICON> ESc Open Menu'
+#   left block   -> 'COMBAT ... Combat RP Total ... Kills ... Assists'
+# It appears while the streamer may STILL be spectating (squads counter readable), so the caller runs
+# this independently of the squads-read gate. Persistent (until the player proceeds), so a 2-read
+# confirm + latch avoids duplicate game_end rows.
+_R_TABS   = (0.28, 0.08, 0.72, 0.14)   # DEATH RECAP / SUMMARY / EXPERIENCE / PASSES
+_R_RANKED = (0.33, 0.13, 0.60, 0.31)   # RANKED ... Ranked Points (Lost)
+_R_BOTBAR = (0.50, 0.95, 1.00, 1.00)   # ... Return to Lobby ... Proceed ... Open Menu
+_R_PLACE  = (0.64, 0.48, 0.95, 0.78)   # MATCH PLACEMENT / Placement <N>  (best-effort; may be webcam-occluded)
+
+_RE_EXPERIENCE = re.compile(r"[e3]xp[e3]r[il1][e3]nc", re.I)   # EXPERIENCE
+_RE_PASSES     = re.compile(r"pass[e3]s", re.I)                # PASSES
+_RE_RECAP      = re.compile(r"r[e3]cap", re.I)                 # DEATH RECAP
+_RE_RETLOBBY   = re.compile(r"r[e3]turn\s*t[o0]\s*l[o0]bby", re.I)  # Return to Lobby (also on spectate)
+_RE_RANKEDPTS  = re.compile(r"rank[e3]d\s*p[o0][il1]nt", re.I) # Ranked Points
+_RE_COMBATRP   = re.compile(r"c[o0]mbat\s*rp", re.I)          # Combat RP
+
+# Placement on the summary screen: a 'Placement' label followed by an integer, or a lone '#N'.
+_RE_SUMMARY_PLACE = re.compile(r"plac[e3]m[e3]nt\s*#?\s*0*(\d{1,2})|#\s*0*(\d{1,2})", re.I)
+
+
+def _extract_summary_placement(text):
+    """Best-effort finishing placement (1..20) from the summary 'MATCH PLACEMENT' region, else None."""
+    m = _RE_SUMMARY_PLACE.search(text or "")
+    if not m:
+        return None
+    n = int(m.group(1) or m.group(2))
+    return n if 1 <= n <= 20 else None
+
+
+def read_end_screen(frame_bgra, ocr_region):
+    """Detect the post-match SUMMARY/EXPERIENCE end screen. Returns (is_end, hits, raw, placement).
+
+    is_end     True when >=2 distinct end-screen anchors match (robust against a lone stray word).
+    hits       number of distinct anchors matched (strength).
+    raw        the concatenated OCR text that drove the decision (logging/debug).
+    placement  best-effort finishing placement 1..20 from the MATCH PLACEMENT region, else None.
+
+    Runs regardless of the squads-read state: this screen appears while the streamer may still be in a
+    death-spectate (squads counter readable), which is exactly when the squads-gated begin/end path is
+    skipped.
+    """
+    if frame_bgra is None or frame_bgra.size == 0:
+        return False, 0, "", None
+    tabs = ocr_region(_crop(frame_bgra, _R_TABS))
+    rank = ocr_region(_crop(frame_bgra, _R_RANKED))
+    botr = ocr_region(_crop(frame_bgra, _R_BOTBAR))
+    blob = " | ".join(t.strip() for t in (tabs, rank, botr) if t.strip())
+    hits = 0
+    for rx in (_RE_EXPERIENCE, _RE_PASSES, _RE_RECAP, _RE_RETLOBBY, _RE_RANKEDPTS, _RE_COMBATRP):
+        if rx.search(blob):
+            hits += 1
+    if hits < 2:
+        return False, hits, blob[:200], None
+    placement = _extract_summary_placement(ocr_region(_crop(frame_bgra, _R_PLACE)))
+    return True, hits, blob[:200], placement
+
 
 def extract_placement(text):
     """Parse the streamer's finishing placement (1..20) from an end-screen OCR string, else None.
@@ -105,10 +169,8 @@ def read_game_state(frame_bgra, ocr_region):
         raw = " | ".join(t.strip() for t in (center, bot, left) if t.strip())
         return "begin", begin_hits, raw[:200]
 
-    # --- end (best-effort) ---
-    mid = ocr_region(_crop(frame_bgra, _R_MIDBAN))
-    end_hits = sum(bool(rx.search(mid)) for rx in (_RE_ELIM, _RE_CHAMPION, _RE_PLACED))
-    if end_hits:
-        return "end", end_hits, mid.strip()[:200]
-
+    # End detection moved to read_end_screen (2026-08-04): the real end screen is the post-match
+    # SUMMARY/EXPERIENCE screen (validated anchors), not the transient banner the old _R_MIDBAN /
+    # _RE_ELIM path hunted -- and it must run even when the squads counter is readable (spectate),
+    # so the caller invokes read_end_screen independently rather than through this squads-gated path.
     return "unknown", 0, ""

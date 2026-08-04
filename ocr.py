@@ -34,7 +34,7 @@ from database import PlayerDatabase
 from detect_killfeed import detect_for_stream, detect_killfeed_from_frame, detect_content_x_bounds, open_stream, _get_frame_dimensions
 from detect_ranked import is_ranked_game
 from detect_squads import read_squads_left
-from detect_game_state import read_game_state, extract_placement
+from detect_game_state import read_game_state, read_end_screen
 import rank_gate
 from parsers import parse_killfeed_line
 
@@ -743,6 +743,15 @@ class ChannelWorker(threading.Thread):
         self._gs_unknown_n: int = 0         # consecutive non-begin reads; clears _in_begin for streams
                                             # with no squads signal (sub-900p) once the begin screen ends
         self._last_gamestate_read: float = 0.0   # throttle for the begin-screen OCR (own interval)
+        # Post-match SUMMARY end-screen detection (bead 0ef). Runs regardless of the squads gate (the
+        # end screen shows while the streamer may still be spectating). One game_end per end span:
+        # _in_end latches on emit; cleared when active play resumes (a squads DECREASE / new match) or
+        # the end screen has been gone for a couple reads.
+        self._last_endscreen_read: float = 0.0   # throttle for the end-screen OCR (own interval)
+        self._end_pending_n: int = 0             # consecutive end-screen confirmations
+        self._end_pending_ts: float = 0.0        # wall-clock when the end screen was FIRST seen
+        self._in_end: bool = False               # inside an emitted end span (debounce latch)
+        self._end_absent_n: int = 0              # consecutive non-end reads; clears _in_end
         self._last_squads_persist: float = 0.0   # throttle for the squads_read continuity heartbeat
 
     def stop(self):
@@ -1019,6 +1028,13 @@ class ChannelWorker(threading.Thread):
                             str(eg_dir / f"{int(now)}.jpg"),
                             cv2.cvtColor(frame_bgra, cv2.COLOR_BGRA2BGR),
                         )
+
+                    # Post-match SUMMARY end-screen detection (bead 0ef). Runs INDEPENDENTLY of the
+                    # squads gate below: the end screen appears while the streamer may still be in a
+                    # death-spectate (squads counter readable), which is exactly when the squads-gated
+                    # begin/end path is skipped. Self-throttled to GAME_STATE_END_INTERVAL_SECONDS.
+                    if GAME_STATE_TRACK_ENABLED and fh_cur >= GAME_STATE_MIN_FRAME_HEIGHT:
+                        self._check_end_screen(frame_bgra, now)
 
                     # Squads-left observed-placement tracking (bead hmz, log-only). Read the top-right
                     # 'N SQUADS LEFT' HUD ~every SQUADS_TRACK_INTERVAL_SECONDS and log transitions.
@@ -1418,22 +1434,54 @@ class ChannelWorker(threading.Thread):
                 except Exception as _e:
                     if os.environ.get("SQUADS_DEBUG"):
                         print(f"[SqDbg:{self.streamer}] game_begin persist error: {_e}")
-            elif self._gs_pending == "end":
-                # Post-match SQUAD ELIMINATED / placement screen. Parse the OBSERVED finish ('PLACED
-                # #N') -- a direct reading, better than kill-order inference and covering the top
-                # placements the squads counter can't. Persisted for the rating engine (bead: observed
-                # placement). The next game_begin is still the authoritative segmentation close.
-                _placed = extract_placement(graw)
-                print(f"[GameState:{self.streamer}] end screen"
-                      f"{f' -> PLACED #{_placed}' if _placed else ''} (conf={gconf})")
-                try:
-                    import db_log
-                    db_log.insert_boundary(self.streamer, _gts, "game_end",
-                                           source="screen_text", raw=graw, placement=_placed)
-                except Exception:
-                    pass
-                self._gs_pending = ""   # allow re-detection of a later end screen
-                self._gs_pending_n = 0
+            # NOTE: end detection moved OUT of this method to _check_end_screen (bead 0ef, 2026-08-04):
+            # the real end screen is the post-match SUMMARY/EXPERIENCE screen, which appears while the
+            # squads counter is still readable (death-spectate), so it can't be gated behind sq-is-None.
+
+    def _check_end_screen(self, frame_bgra, now):
+        """Detect the post-match SUMMARY/EXPERIENCE end screen (detect_game_state.read_end_screen) and
+        persist a game_end boundary + observed placement (bead 0ef). Runs INDEPENDENTLY of the squads
+        gate: the summary screen shows while the streamer may still be spectating (squads readable),
+        exactly when the squads-gated begin/end path is skipped. Debounced -- one game_end per end span
+        (_in_end latch), cleared once the screen has been gone GAME_STATE_END_MIN_READS reads. Self-
+        throttled to GAME_STATE_END_INTERVAL_SECONDS."""
+        if now - self._last_endscreen_read < GAME_STATE_END_INTERVAL_SECONDS:
+            return
+        self._last_endscreen_read = now
+        try:
+            is_end, hits, raw, placement = read_end_screen(
+                frame_bgra,
+                lambda reg: ocr_with_easyocr(preprocess_for_easyocr(reg)[0]),
+            )
+        except Exception as _e:
+            is_end, hits, raw, placement = False, 0, "", None
+            if os.environ.get("SQUADS_DEBUG"):
+                print(f"[SqDbg:{self.streamer}] end_screen error: {_e}")
+
+        if not is_end:
+            self._end_absent_n += 1
+            if self._end_absent_n >= GAME_STATE_END_MIN_READS:
+                self._in_end = False        # end span over -> allow the NEXT end screen to fire
+                self._end_pending_n = 0
+            return
+
+        # An end screen is present. Confirm over MIN_READS to reject a 1-frame blip; anchor at first sight.
+        self._end_absent_n = 0
+        if self._end_pending_n == 0:
+            self._end_pending_ts = now
+        self._end_pending_n += 1
+        if self._end_pending_n >= GAME_STATE_END_MIN_READS and not self._in_end:
+            self._in_end = True             # latch: one game_end per end span
+            _ets = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self._end_pending_ts or now))
+            print(f"[GameState:{self.streamer}] SUMMARY end screen"
+                  f"{f' -> PLACED #{placement}' if placement else ''} (hits={hits})")
+            try:
+                import db_log
+                db_log.insert_boundary(self.streamer, _ets, "game_end",
+                                       source="screen_text", raw=raw, placement=placement)
+            except Exception as _e:
+                if os.environ.get("SQUADS_DEBUG"):
+                    print(f"[SqDbg:{self.streamer}] game_end persist error: {_e}")
 
     def _write_events(self, completed_events: list):
         import db_log

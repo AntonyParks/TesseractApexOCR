@@ -492,6 +492,12 @@ GAME_STATE_TRACK_INTERVAL_SECONDS = 30   # own cadence for the begin-screen OCR 
                                          # squads cadence): the screen persists minutes, so 30s still
                                          # confirms in ~60s at MIN_READS=2 while ~4x cheaper in a lobby
                                          # span (a select screen can last 20 min = ~600 reads at 8s).
+GAME_STATE_END_INTERVAL_SECONDS = 10     # cadence for the post-match SUMMARY end-screen OCR. Runs
+                                         # INDEPENDENTLY of the squads gate (the end screen appears while
+                                         # the streamer may still be spectating, squads readable) so it
+                                         # needs its own throttle. Tighter than the begin cadence (30s):
+                                         # a fast requeue can leave the summary up only a few seconds.
+GAME_STATE_END_MIN_READS       = 2       # consecutive confirmations before persisting a game_end
 GAME_STATE_MIN_FRAME_HEIGHT = 720        # min height for the begin/end SCREEN-text reads. Much lower
                                          # than SQUADS_MIN_FRAME_HEIGHT (900): the squads COUNTER is a
                                          # tiny HUD glyph that needs 900p, but the begin/end BANNERS
