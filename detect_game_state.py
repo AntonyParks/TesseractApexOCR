@@ -132,6 +132,13 @@ def read_end_screen(frame_bgra, ocr_region):
     if hits < 2:
         return False, hits, blob[:200], None
     placement = _extract_summary_placement(ocr_region(_crop(frame_bgra, _R_PLACE)))
+    # A win shows the 'CHAMPIONS' banner on this same summary screen (validated live: 'CHAMPIONS' /
+    # '@<name>CHAMPIONS' in the ranked region) -> placement #1. Safe to key on here because we've
+    # already confirmed the SUMMARY tabs (EXPERIENCE/PASSES) -- the dropship 'champion of last game'
+    # blurb never reaches this branch. This is the ONLY reliable source of the #1 finishes the squads
+    # counter and the (often webcam-occluded) placement field both miss.
+    if placement is None and _RE_CHAMPION.search(blob):
+        placement = 1
     return True, hits, blob[:200], placement
 
 
