@@ -47,7 +47,12 @@ STREAM_QUALITY = "best"          # streamlink quality: "best", "1080p60", "720p6
 # N=2 matches FRAME_PROCESS_INTERVAL (0.5s) and the single shared-reader OCR ceiling (~13 readtext/s
 # / 6 streams ~= 2/stream). Set 0 to disable (revert to `-c copy`, in-process 60 fps decode).
 STREAM_DECODE_FPS = 2
-FRAME_PROCESS_INTERVAL = 0.5     # seconds between processed frames per channel.
+FRAME_PROCESS_INTERVAL = 0.1     # seconds between processed frames per channel. Now that ffmpeg caps
+                                 # delivery at STREAM_DECODE_FPS (2fps = one frame/500ms), this throttle
+                                 # is redundant AND harmful at 0.5: 0.5==delivery interval aliased away
+                                 # ~half the frames (a frame arriving at 499ms got rejected, next came
+                                 # 500ms later). 0.1 lets every delivered frame through; supply is still
+                                 # supply-capped at 2fps by ffmpeg. Was 0.5 (pre-STREAM_DECODE_FPS).
 # Restored 1.0->0.5 (2026-07-15) after the GPU CRAFT detector port (EASYOCR_DETECTOR_DML, bead hy2)
 # cut per-line OCR ~305->~65ms. Measured (scratchpad/throughput_harness.py, DML detector): 0.5s now
 # runs peak-fight at 1.44x realtime (was 0.54x on CPU, which dropped frames in fights) -> 0.5s is
