@@ -527,6 +527,21 @@ SAVE_BOUNDARY_FRAMES = False                      # Master toggle for this captu
 BOUNDARY_FRAME_INTERVAL_SECONDS = 20              # Per-streamer cadence; keeps disk/volume bounded
 BOUNDARY_FRAME_DIR = Path("boundary_frames")      # Root dir; streamer subdirs created automatically
 
+# ==================== ENDGAME BURST FRAME CAPTURE (win-screen collection, bead 0ef) ====================
+# The end/Victory/placement screen is nearly never captured (4 game_end rows vs 207 squads_reset = 2%)
+# because _process_game_state only runs when the squads HUD read FAILS, self-gates to 30s, and its
+# anchors were tuned on a LOSS exemplar. Before we can detect the WIN screen we need real exemplars of
+# what it OCRs as through the killfeed model -- which we have zero of. So: when the squads counter is
+# read low (<=THRESH, i.e. the final fight), burst-save full frames every few seconds for a short
+# window to catch the 2->1 wipe, the Victory/Champion banner, and whether the counter is even readable
+# at the end. TEMPORARY collection toggle (like SAVE_BOUNDARY_FRAMES): disable + restart once enough
+# win screens are captured and the detector is tuned on them.
+SAVE_ENDGAME_BURST_FRAMES       = True             # Master toggle for the low-squads burst capture
+ENDGAME_BURST_SQUADS_THRESH     = 3                 # trigger the burst when a squads read is <= this
+ENDGAME_BURST_SECONDS           = 120              # capture window length after the triggering low read
+ENDGAME_BURST_INTERVAL_SECONDS  = 2.5              # per-frame cadence within the burst (catch transients)
+ENDGAME_BURST_DIR = Path("endgame_frames")         # Root dir; streamer subdirs created automatically
+
 # ==================== EASYOCR ====================
 USE_EASYOCR = True                       # Use EasyOCR (CRAFT + CRNN) as the primary local OCR engine
 EASYOCR_LANGUAGES = ['en']               # Languages for EasyOCR reader (add 'ko', 'ja' if needed)

@@ -699,6 +699,10 @@ class ChannelWorker(threading.Thread):
         # lobby screen detection; see config.SAVE_BOUNDARY_FRAMES). Independent of killfeed
         # detection -- these screens replace the killfeed entirely, so capture unconditionally.
         self._last_boundary_capture: float = 0.0
+        # Endgame burst capture (bead 0ef win-screen collection): when a squads read is <=THRESH the
+        # final fight is on; burst-save frames until this wall-clock to catch the Victory/placement screen.
+        self._endgame_burst_until: float = 0.0
+        self._last_endgame_burst_frame: float = 0.0
         # Squads-left observed-placement tracking (bead hmz, log-only). Monotonic non-increasing over
         # a match; a LARGE jump UP (e.g. 3 -> 18) means a new match. Small ups (16->18) are OCR digit
         # misreads (6<->8) -- smoothed out by requiring a value to repeat before committing.
@@ -1004,6 +1008,18 @@ class ChannelWorker(threading.Thread):
                             cv2.cvtColor(frame_bgra, cv2.COLOR_BGRA2BGR),
                         )
 
+                    # Endgame burst capture: while inside a low-squads window (set below when a read is
+                    # <=THRESH), save frames fast to catch the transient Victory/placement screen.
+                    if (SAVE_ENDGAME_BURST_FRAMES and now < self._endgame_burst_until
+                            and now - self._last_endgame_burst_frame >= ENDGAME_BURST_INTERVAL_SECONDS):
+                        self._last_endgame_burst_frame = now
+                        eg_dir = ENDGAME_BURST_DIR / self.streamer
+                        eg_dir.mkdir(parents=True, exist_ok=True)
+                        cv2.imwrite(
+                            str(eg_dir / f"{int(now)}.jpg"),
+                            cv2.cvtColor(frame_bgra, cv2.COLOR_BGRA2BGR),
+                        )
+
                     # Squads-left observed-placement tracking (bead hmz, log-only). Read the top-right
                     # 'N SQUADS LEFT' HUD ~every SQUADS_TRACK_INTERVAL_SECONDS and log transitions.
                     _since_squads = now - self._last_squads_read
@@ -1027,6 +1043,11 @@ class ChannelWorker(threading.Thread):
                                   f"cur={self._squads_left} pend={self._squads_pending} "
                                   f"evt={int(_evt_read)} raw={_raw!r}")
                         if sq is not None:
+                            # Endgame burst arm: a low squads read means the final fight is on. Open a
+                            # capture window so the next frames catch the 2->1 wipe + Victory/placement
+                            # screen (raw-exemplar collection to tune the win detector; see config).
+                            if SAVE_ENDGAME_BURST_FRAMES and sq <= ENDGAME_BURST_SQUADS_THRESH:
+                                self._endgame_burst_until = now + ENDGAME_BURST_SECONDS
                             # A readable squads HUD proves an ACTIVE match -> any begin span is over.
                             # Clear the begin latch + game-state candidate so the NEXT begin re-fires.
                             self._in_begin = False
