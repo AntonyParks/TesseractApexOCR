@@ -89,11 +89,20 @@ _CONFIRM_ANCHORS = (_RE_EXPERIENCE, _RE_PASSES, _RE_RECAP, _RE_RETLOBBY, _RE_RAN
 # expensive 3-region confirm only runs on post-death frames, not every gameplay frame.
 _RE_OPENMENU = re.compile(r"[o0]p[e3]n\s*m[e3]nu", re.I)
 
-# Placement on the summary screen: REQUIRE the 'Placement' label + integer. A bare '#N' is NOT accepted
-# -- the right side of the frame carries rank overlays ('MASTER #819', 'APEX PREDATOR #132') and a
-# stray '#12'-shaped rank would otherwise persist as a false finish (cf. the old _RE_PLACED 'R2 Place'
-# bug). An unvalidated/occluded region now yields None instead of a plausible-looking wrong integer.
-_RE_SUMMARY_PLACE = re.compile(r"plac[e3]m[e3]nt\s*#?\s*0*(\d{1,2})", re.I)
+# Placement on the summary screen. First try the 'Placement' label + integer (when OCR reads label and
+# value together). The recap lays LABELS and VALUES in separate columns, though, so the OCR often reads
+# 'Placement RP Total Placement Cost of Entry ... #3 ...' -- label and value far apart. So fall back to
+# a bare '#N' (1..20) WITHIN this region only: _R_PLACE is the mid-right MATCH PLACEMENT box, BELOW the
+# top-right rank overlays ('MASTER #819', 'APEX PREDATOR #132'), so a '#N' here is the finish, not a
+# rank. The 1..20 clamp rejects RP values; the region gate keeps ranks out (batch #3).
+# Placement: require the 'Placement' label IMMEDIATELY followed by the integer (the (?!\d) stops
+# 'Placement #132'-style ranks reading as #13). A bare '#N' fallback was tried and REVERTED: some
+# streams render a rank overlay ('MASTER #019', TAS.gg) INSIDE this region, so a lone '#N' -- even with
+# the label present nearby -- picks up the rank (Swole -> false #19). On a column-split OCR (label and
+# value in separate columns) this safely returns None rather than a wrong finish; placement is data-
+# only and wins are already covered by CHAMPIONS. A robust column-split read needs bounding-box
+# association (reader detail=1), deferred. (batch #3 -> hardened + safe, full recovery deferred.)
+_RE_SUMMARY_PLACE = re.compile(r"plac[e3]m[e3]nt\s*#?\s*0*(\d{1,2})(?!\d)", re.I)
 
 
 def _extract_summary_placement(text):
@@ -105,32 +114,47 @@ def _extract_summary_placement(text):
     return n if 1 <= n <= 20 else None
 
 
+# Spectate/death screen (batch #1): after the streamer dies they watch a teammate. The bottom action
+# bar then shows spectate-only controls -- 'Report Player' / 'Next Teammate' -- which the post-match
+# SUMMARY bar ('Proceed / Return to Lobby / Open Menu') never has. That lone anchor cleanly separates
+# 'streamer is dead-spectating' (kills on screen belong to the spectated game, NOT this streamer) from
+# the summary. Used to suppress killfeed logging while dead so a dead streamer's match isn't polluted.
+# Anchor on 'Report' alone: it's distinctive to the spectate bar (the SUMMARY bar is only Proceed /
+# Return to Lobby / Open Menu) and survives the 'Player'->'Piayer' l/i garble seen in the wild.
+_RE_REPORTPLAYER = re.compile(r"r[e3]p[o0]rt", re.I)          # Report [Player]
+_RE_NEXTTEAMMATE = re.compile(r"n[e3]xt\s*t[e3]am", re.I)     # Next Teammate
+
+
 def read_end_screen(frame_bgra, ocr_region):
-    """Detect the post-match SUMMARY/EXPERIENCE end screen. Returns (is_end, hits, raw, placement).
+    """Detect the post-death screens. Returns (state, hits, raw, placement) where:
+        state ∈ {'end', 'spectate', None}
+        hits/placement meaningful only for 'end' (the post-match SUMMARY/EXPERIENCE screen).
 
-    is_end     True when >=2 distinct confirmation anchors match (robust against a lone stray word).
-    hits       number of distinct confirmation anchors matched (strength).
-    raw        the concatenated OCR text that drove the decision (logging/debug).
-    placement  best-effort finishing placement 1..20 from the MATCH PLACEMENT region, else None.
+    'end'      the post-match SUMMARY screen (>=2 confirmation anchors); placement 1..20 if readable.
+    'spectate' the streamer is DEAD and watching a teammate (bottom bar has 'Report Player'/'Next
+               Teammate'). The killfeed on screen is the spectated game's, not this streamer's.
+    None       gameplay / lobby (no post-death bottom bar).
 
-    Runs regardless of the squads-read state: this screen appears while the streamer may still be in a
-    death-spectate (squads counter readable), which is exactly when the squads-gated begin/end path is
-    skipped. Two-stage to bound cost: a cheap bottom-bar pre-check gates the 3-region confirm so active
-    gameplay (which never shows 'Return to Lobby'/'Open Menu') pays only one region.
+    Runs regardless of the squads-read state. Two-stage to bound cost: a cheap bottom-bar pre-check
+    gates the rest so active gameplay (no 'Return to Lobby'/'Open Menu') pays only one region.
     """
     if frame_bgra is None or frame_bgra.size == 0:
-        return False, 0, "", None
+        return None, 0, "", None
     # Stage 1: bottom action bar -- present on summary AND spectate, absent in gameplay.
     botr = ocr_region(_crop(frame_bgra, _R_BOTBAR))
     if not (_RE_RETLOBBY.search(botr) or _RE_OPENMENU.search(botr)):
-        return False, 0, botr.strip()[:200], None
-    # Stage 2: confirm the SUMMARY screen specifically (spectate shows the bar but none of these).
+        return None, 0, botr.strip()[:200], None
+    # Spectate is identifiable from the bottom bar alone (Report Player / Next Teammate) and the
+    # SUMMARY never has those -- check it first (cheaper, skips the tabs/ranked OCR).
+    if _RE_REPORTPLAYER.search(botr) or _RE_NEXTTEAMMATE.search(botr):
+        return "spectate", 0, botr.strip()[:200], None
+    # Stage 2: confirm the SUMMARY screen specifically.
     tabs = ocr_region(_crop(frame_bgra, _R_TABS))
     rank = ocr_region(_crop(frame_bgra, _R_RANKED))
     blob = " | ".join(t.strip() for t in (tabs, rank, botr) if t.strip())
     hits = sum(bool(rx.search(blob)) for rx in _CONFIRM_ANCHORS)
     if hits < 2:
-        return False, hits, blob[:200], None
+        return None, hits, blob[:200], None
     placement = _extract_summary_placement(ocr_region(_crop(frame_bgra, _R_PLACE)))
     # A win shows the 'CHAMPIONS' banner on this same summary screen (validated live: 'CHAMPIONS' /
     # '@<name>CHAMPIONS' in the ranked region) -> placement #1. Safe to key on here because we've
@@ -139,7 +163,7 @@ def read_end_screen(frame_bgra, ocr_region):
     # counter and the (often webcam-occluded) placement field both miss.
     if placement is None and _RE_CHAMPION.search(blob):
         placement = 1
-    return True, hits, blob[:200], placement
+    return "end", hits, blob[:200], placement
 
 
 def extract_placement(text):

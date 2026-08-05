@@ -752,6 +752,12 @@ class ChannelWorker(threading.Thread):
         self._end_pending_ts: float = 0.0        # wall-clock when the end screen was FIRST seen
         self._in_end: bool = False               # inside an emitted end span (debounce latch)
         self._end_absent_n: int = 0              # consecutive non-end reads; clears _in_end
+        # Spectate/death (batch #1): while dead-spectating a teammate, the on-screen killfeed is the
+        # SPECTATED game's, not this streamer's -> _spectating gates OFF killfeed logging so a dead
+        # streamer's match isn't polluted with kills that happened after they died. Cleared after a
+        # couple non-spectate reads (revive back to gameplay, or the next game).
+        self._spectating: bool = False
+        self._spectate_absent_n: int = 0
         self._last_squads_persist: float = 0.0   # throttle for the squads_read continuity heartbeat
 
     def stop(self):
@@ -1105,16 +1111,25 @@ class ChannelWorker(threading.Thread):
                                         if os.environ.get("SQUADS_DEBUG"):
                                             print(f"[SqDbg:{self.streamer}] heartbeat persist error: {_e}")
                             elif sq < cur:
-                                if self._squads_pending is not None and sq <= self._squads_pending:
-                                    self._squads_pending_n += 1
-                                else:
-                                    self._squads_pending_n = 1
-                                    self._squads_pending_ts = now   # first sight of THIS drop ~= wipe time
-                                self._squads_pending = sq       # track the latest (lowest) candidate
-                                drop = cur - self._squads_pending
-                                need = 2 if drop <= 4 else (3 if drop <= 7 else 4)
-                                if self._squads_pending_n >= need:
-                                    committed = True
+                                # Tens-digit misread guard (batch #2): "11 SQUADS LEFT" OCR'd as "1"
+                                # (common on the death-spectate screen) reads as a single digit equal to
+                                # cur's tens OR units digit, implying an impossible 10+ squad drop in one
+                                # ~30s read. A real drop from 11-19 to a lone 1-9 never happens (squads
+                                # fall ~1 at a time). Reject it so it can't fabricate a squad_wipe/deep
+                                # placement -- cur re-syncs at the next real read or the next squads_reset.
+                                _tens_misread = (cur >= 11 and sq < 10 and (cur - sq) > 4
+                                                 and (sq == cur % 10 or sq == cur // 10))
+                                if not _tens_misread:
+                                    if self._squads_pending is not None and sq <= self._squads_pending:
+                                        self._squads_pending_n += 1
+                                    else:
+                                        self._squads_pending_n = 1
+                                        self._squads_pending_ts = now   # first sight of THIS drop ~= wipe time
+                                    self._squads_pending = sq       # track the latest (lowest) candidate
+                                    drop = cur - self._squads_pending
+                                    need = 2 if drop <= 4 else (3 if drop <= 7 else 4)
+                                    if self._squads_pending_n >= need:
+                                        committed = True
                             else:  # sq > cur
                                 if sq - cur >= 5:
                                     if self._squads_pending == sq:
@@ -1449,16 +1464,29 @@ class ChannelWorker(threading.Thread):
             return
         self._last_endscreen_read = now
         try:
-            is_end, hits, raw, placement = read_end_screen(
+            state, hits, raw, placement = read_end_screen(
                 frame_bgra,
                 lambda reg: ocr_with_easyocr(preprocess_for_easyocr(reg)[0]),
             )
         except Exception as _e:
-            is_end, hits, raw, placement = False, 0, "", None
+            state, hits, raw, placement = None, 0, "", None
             if os.environ.get("SQUADS_DEBUG"):
                 print(f"[SqDbg:{self.streamer}] end_screen error: {_e}")
 
-        if not is_end:
+        # Spectate/death latch (batch #1): set on a spectate read, clear after 2 non-spectate reads
+        # (revive back into gameplay, or the next game). Gates killfeed logging in _write_events.
+        if state == "spectate":
+            self._spectate_absent_n = 0
+            if not self._spectating:
+                self._spectating = True
+                print(f"[GameState:{self.streamer}] spectate/death -> suppressing killfeed logging")
+        else:
+            self._spectate_absent_n += 1
+            if self._spectating and self._spectate_absent_n >= 2:
+                self._spectating = False
+                print(f"[GameState:{self.streamer}] spectate ended -> resuming killfeed logging")
+
+        if state != "end":
             self._end_absent_n += 1
             if self._end_absent_n >= 2:      # require 2 absent reads to clear (a single dropped read
                 self._in_end = False         # must not clear the latch and let a re-emit through)
@@ -1492,6 +1520,12 @@ class ChannelWorker(threading.Thread):
                     print(f"[SqDbg:{self.streamer}] game_end persist error: {_e}")
 
     def _write_events(self, completed_events: list):
+        # Spectate/death gate (batch #1): while this streamer is dead and spectating a teammate, the
+        # killfeed on screen belongs to the SPECTATED game, not theirs -- dropping it here keeps their
+        # match from being extended with kills that happened after they died (which mis-orders survival
+        # and corrupts their placement). Resumes automatically when _check_end_screen clears the latch.
+        if self._spectating:
+            return
         import db_log
         for event_time, best_text, crop, crop_filename, icon_vote, read_count in completed_events:
             with self.db_lock:
