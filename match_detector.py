@@ -345,16 +345,15 @@ def detect_matches_from_db(
         return []
 
     conn = sqlite3.connect(str(db_path), check_same_thread=False)
-    # BleedOut lines are kill-equivalents: the game credits the bleed-out death to the
-    # knocker, rendered as "Knocker [Bleed Out] Victim". Only both-name rows are included --
-    # single-sided BleedOut rows are ambiguous (a truncated read, or an unattributed
-    # ring/fall death where the lone name is actually the VICTIM sitting in the attacker
-    # field), and crediting those would hand kills to dying players.
-    # BleedOut counting: by default require BOTH names (a lone name is ambiguous which side). Set env
-    # BLEEDOUT_REQUIRE_ATTACKER=0 to relax to VICTIM-only (matching the Kill rule) -- used to A/B the
-    # capture-vs-count gap on a scratch board before deciding to change the default. Env-driven so
-    # production (elo_autorebuild) is unchanged unless the env is set.
-    _bo_require_atk = os.environ.get("BLEEDOUT_REQUIRE_ATTACKER", "1") != "0"
+    # BleedOut lines are kill-equivalents ("Knocker [Bleed Out] Victim"). A BleedOut with a VICTIM is
+    # counted like a Kill (the victim died at this order; the attacker is optional for survival-order
+    # ELO). DEFAULT relaxed to victim-only 2026-08-05 to close the capture-vs-count gap: after the ~30x
+    # sampling fix, victim-only BleedOuts scored HIGHER quality than the already-counted Kill-victim-
+    # only rows (39% vs 26% confirmed-real), and a board A/B recovered +11% kills with no over-merge
+    # (max players 57->59, <62) and only +4% players (not a phantom flood). The empty-VICTIM guard
+    # (below) still drops the actual fabrication source (bead o1o). Set env BLEEDOUT_REQUIRE_ATTACKER=1
+    # to restore the old both-names strictness.
+    _bo_require_atk = os.environ.get("BLEEDOUT_REQUIRE_ATTACKER", "0") != "0"
     _bo_clause = (
         "event_type = 'BleedOut' AND attacker IS NOT NULL AND TRIM(attacker) != '' "
         "AND victim IS NOT NULL AND TRIM(victim) != ''"
