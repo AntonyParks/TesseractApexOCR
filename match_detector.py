@@ -7,6 +7,7 @@ signals a new match. Within a match, kill_order is assigned chronologically.
 
 import bisect
 import csv
+import os
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -349,13 +350,23 @@ def detect_matches_from_db(
     # single-sided BleedOut rows are ambiguous (a truncated read, or an unattributed
     # ring/fall death where the lone name is actually the VICTIM sitting in the attacker
     # field), and crediting those would hand kills to dying players.
+    # BleedOut counting: by default require BOTH names (a lone name is ambiguous which side). Set env
+    # BLEEDOUT_REQUIRE_ATTACKER=0 to relax to VICTIM-only (matching the Kill rule) -- used to A/B the
+    # capture-vs-count gap on a scratch board before deciding to change the default. Env-driven so
+    # production (elo_autorebuild) is unchanged unless the env is set.
+    _bo_require_atk = os.environ.get("BLEEDOUT_REQUIRE_ATTACKER", "1") != "0"
+    _bo_clause = (
+        "event_type = 'BleedOut' AND attacker IS NOT NULL AND TRIM(attacker) != '' "
+        "AND victim IS NOT NULL AND TRIM(victim) != ''"
+        if _bo_require_atk else
+        "event_type = 'BleedOut' AND victim IS NOT NULL AND TRIM(victim) != ''"
+    )
     rows = conn.execute(
-        """
+        f"""
         SELECT id, streamer, timestamp, attacker, victim, attacker_conf, victim_conf, crop_filename
         FROM events
         WHERE ((event_type = 'Kill' AND victim IS NOT NULL AND TRIM(victim) != '')
-               OR (event_type = 'BleedOut' AND attacker IS NOT NULL AND TRIM(attacker) != ''
-                   AND victim IS NOT NULL AND TRIM(victim) != ''))
+               OR ({_bo_clause}))
           AND source IN ('trocr', 'easyocr')
         ORDER BY timestamp ASC
         """
