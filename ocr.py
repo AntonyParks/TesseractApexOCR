@@ -1052,7 +1052,13 @@ class ChannelWorker(threading.Thread):
                         print(f"[Squads:{self.streamer}] skipping squads reads — "
                               f"{fw_cur}x{fh_cur} below {SQUADS_MIN_FRAME_HEIGHT}p (HUD counter unreliable)")
                         self._squads_lowres_logged = True
-                    if SQUADS_TRACK_ENABLED and not _squads_lowres and (_squads_due or _squads_evt):
+                    if (SQUADS_TRACK_ENABLED and not _squads_lowres and not self._spectating
+                            and (_squads_due or _squads_evt)):
+                        # not self._spectating (batch #1): while dead-spectating, the squads counter
+                        # shows the SPECTATED (same-lobby) game continuing to drain -- reading it would
+                        # mis-attribute those ongoing squad-wipes/placement to THIS (already-dead)
+                        # streamer. Skip squads tracking until spectate ends; cur re-syncs at the next
+                        # game's reset. (The killfeed IS still logged -- those are real opponent kills.)
                         self._last_squads_read = now
                         _evt_read = self._squads_read_asap
                         self._squads_read_asap = False
@@ -1520,12 +1526,11 @@ class ChannelWorker(threading.Thread):
                     print(f"[SqDbg:{self.streamer}] game_end persist error: {_e}")
 
     def _write_events(self, completed_events: list):
-        # Spectate/death gate (batch #1): while this streamer is dead and spectating a teammate, the
-        # killfeed on screen belongs to the SPECTATED game, not theirs -- dropping it here keeps their
-        # match from being extended with kills that happened after they died (which mis-orders survival
-        # and corrupts their placement). Resumes automatically when _check_end_screen clears the latch.
-        if self._spectating:
-            return
+        # NOTE: killfeed logging is NOT suppressed during spectate. A dead streamer spectates their OWN
+        # squad, so the killfeed is the SAME lobby's later eliminations -- real kills between the
+        # remaining opponents that belong in this match and let those players be rated. The streamer
+        # themself is scored correctly by their own captured death (victim -> definitive elimination
+        # order); the spectate-specific corruption is the SQUADS counter, which is gated separately.
         import db_log
         for event_time, best_text, crop, crop_filename, icon_vote, read_count in completed_events:
             with self.db_lock:
