@@ -16,9 +16,13 @@ from pathlib import Path
 from statistics import median
 from typing import Optional
 
-GAP_SECONDS = 90        # 1.5 minutes between matches (FALLBACK only: used where no observed game-state
+GAP_SECONDS = 180       # 3 minutes between matches (FALLBACK only: used where no observed game-state
                         # boundary exists -- sub-900p streams, unread windows. See _build_matches / bead
                         # 0ef. It over-splits but never wrongly MERGES two games, the safe failure.)
+                        # Raised 90->180 on 2026-08-08: measured on the clean 2fps window it restitched
+                        # ~21 same-streamer fragments (158->137 matches, solo median players 7->9) with
+                        # ZERO >62 over-merge. Observed game-state boundaries still cut inside the gap,
+                        # so the larger fallback only stitches signal-less lulls.
 MIN_KILLS = 3           # discard matches shorter than this
 CONF_FLOOR = 0.5        # minimum victim_conf to participate in ELO
 LEGACY_CONF = 0.5       # assigned to rows without a confidence column
@@ -36,10 +40,28 @@ BOUNDARY_CONT_MAX_INTERREAD = 120   # and consecutive in-lull reads must be no f
 # same real game (their feeds overlap wherever the same kills were visible to both). Merge
 # criteria below; confirmed real example: Zuni & Matafe_ 2026-07-02 09:38-09:44, same kills
 # in both feeds with 0-30s skew from differing Twitch delays.
-MERGE_MAX_SKEW_SECONDS = 60    # max timestamp difference for two events to be "the same kill"
+MERGE_MAX_SKEW_SECONDS = 300   # max CONSISTENT clock offset between two streams of one lobby.
+                               # Twitch delay differs per stream: the two real co-lobby pairs the
+                               # old +/-60s window missed aligned at 200s and 260s (2026-08-08 scan
+                               # of 262 overlapping pairs). Offset consistency is enforced via
+                               # MERGE_SKEW_BIN_SECONDS voting, so widening this does NOT loosen
+                               # matching -- see _shared_event_pairs.
+MERGE_SKEW_BIN_SECONDS = 20    # shared events must agree on the clock offset within this bin
 MERGE_MIN_SHARED = 3           # shared kills required before two matches merge
 MERGE_NAME_SIM = 0.75          # SequenceMatcher threshold on "attacker|victim" (OCR garbles)
-MERGE_WINDOW_SLOP = 120        # extra seconds of window overlap tolerance
+MERGE_DUP_RESIDUAL_TOL = 10    # post-merge duplicate sweep: aligned-clock window in which a
+                               # secondary kill matching a primary kill at the LOOSE sim below is
+                               # the same killfeed line seen twice (union double-count guard)
+MERGE_DUP_NAME_SIM = 0.60      # loose duplicate-sweep threshold: same kill garbled differently on
+                               # two streams usually stays above this; two DIFFERENT kills within
+                               # 10s virtually never do
+MERGE_MAX_UNION_PLAYERS = 62   # reject a pair-merge whose union exceeds a physical lobby (60 + a
+                               # little garble headroom): an impossible union means name-garble
+                               # inflation or a glued fragment chain compounding (the observed
+                               # failure: 3 fragments chaining into one 86-"player" record).
+                               # Keeping the two separate views is the safe failure.
+MERGE_WINDOW_SLOP = 360        # extra seconds of window overlap tolerance (must exceed
+                               # MERGE_MAX_SKEW_SECONDS or skewed co-lobby pairs never meet)
 
 
 @dataclass
@@ -653,26 +675,48 @@ def _build_matches(
 # ---------------------------------------------------------------------------
 
 def _shared_event_pairs(events1: list[KillEvent], events2: list[KillEvent]) -> list[tuple[KillEvent, KillEvent]]:
-    """Greedily pair up events that appear in BOTH lists: same (attacker, victim) up to
-    OCR garbling (fuzzy 'attacker|victim' match) within MERGE_MAX_SKEW_SECONDS."""
-    pairs = []
-    used = set()
-    for k1 in events1:
+    """Pair up events that appear in BOTH lists at ONE consistent clock offset.
+
+    Two streams of the same lobby disagree by a roughly CONSTANT delay (Twitch latency
+    differs per stream; measured real co-lobby skews of 200-260s), so fuzzy candidate
+    pairs (same 'attacker|victim' up to OCR garbling, within MERGE_MAX_SKEW_SECONDS)
+    first VOTE on the offset; only candidates within MERGE_SKEW_BIN_SECONDS of the
+    winning offset are greedily 1-1 matched. This is simultaneously WIDER than the old
+    flat +/-60s window (real skews up to 300s are reachable) and STRICTER (pairs at
+    mutually inconsistent offsets no longer accumulate toward MERGE_MIN_SHARED)."""
+    cands = []  # (i, j, dt, ratio)
+    for i, k1 in enumerate(events1):
         if not (k1.attacker and k1.victim):
             continue
         sig1 = f"{k1.attacker}|{k1.victim}".lower()
-        best_j, best_ratio = None, 0.0
         for j, k2 in enumerate(events2):
-            if j in used or not (k2.attacker and k2.victim):
+            if not (k2.attacker and k2.victim):
                 continue
-            if abs((k1.timestamp - k2.timestamp).total_seconds()) > MERGE_MAX_SKEW_SECONDS:
+            dt = (k2.timestamp - k1.timestamp).total_seconds()
+            if abs(dt) > MERGE_MAX_SKEW_SECONDS:
                 continue
             ratio = SequenceMatcher(None, sig1, f"{k2.attacker}|{k2.victim}".lower()).ratio()
-            if ratio >= MERGE_NAME_SIM and ratio > best_ratio:
-                best_j, best_ratio = j, ratio
-        if best_j is not None:
-            pairs.append((k1, events2[best_j]))
-            used.add(best_j)
+            if ratio >= MERGE_NAME_SIM:
+                cands.append((i, j, dt, ratio))
+    if not cands:
+        return []
+    # vote: the offset supported by the most candidates wins
+    best_off, best_n = 0.0, 0
+    for _, _, dt0, _ in cands:
+        n = sum(1 for _, _, dt, _ in cands if abs(dt - dt0) <= MERGE_SKEW_BIN_SECONDS)
+        if n > best_n:
+            best_n, best_off = n, dt0
+    # greedy 1-1 matching among offset-consistent candidates, best ratio first
+    sel = sorted((c for c in cands if abs(c[2] - best_off) <= MERGE_SKEW_BIN_SECONDS),
+                 key=lambda c: -c[3])
+    used1, used2 = set(), set()
+    pairs = []
+    for i, j, _, _ in sel:
+        if i in used1 or j in used2:
+            continue
+        used1.add(i)
+        used2.add(j)
+        pairs.append((events1[i], events2[j]))
     return pairs
 
 
@@ -706,8 +750,31 @@ def _merge_pair(primary: Match, secondary: Match,
     for k in secondary.kills:
         if id(k) in matched_secondary:
             continue
+        # Loose duplicate sweep (union double-count guard): the strict pairing above only
+        # matches at sim>=MERGE_NAME_SIM. A cross-stream copy of the SAME kill garbled below
+        # that bar would otherwise be unioned as a second kill (and its garbled names as
+        # phantom players) -- with 3-4 streams of one lobby this compounded to impossible
+        # 80+ kill matches. On the aligned clock, a near-simultaneous primary kill with
+        # LOOSELY similar names is the same killfeed line: drop the copy. Victim-only
+        # comparison when either side lacks an attacker (BleedOut rows never strict-pair).
+        aligned = k.timestamp - timedelta(seconds=skew)
+        dup = False
+        for p in primary.kills:
+            if abs((p.timestamp - aligned).total_seconds()) > MERGE_DUP_RESIDUAL_TOL:
+                continue
+            if k.attacker and p.attacker:
+                sim = SequenceMatcher(None, f"{k.attacker}|{k.victim}".lower(),
+                                      f"{p.attacker}|{p.victim}".lower()).ratio()
+            else:
+                sim = SequenceMatcher(None, (k.victim or "").lower(),
+                                      (p.victim or "").lower()).ratio()
+            if sim >= MERGE_DUP_NAME_SIM:
+                dup = True
+                break
+        if dup:
+            continue
         merged_kills.append(KillEvent(
-            timestamp=k.timestamp - timedelta(seconds=skew),
+            timestamp=aligned,
             attacker=k.attacker, victim=k.victim,
             attacker_conf=k.attacker_conf, victim_conf=k.victim_conf,
             source_event_id=k.source_event_id, crop_filename=k.crop_filename,
@@ -766,6 +833,10 @@ def merge_cross_streamer_matches(matches: list[Match]) -> list[Match]:
                     continue
                 kill_pairs = _shared_event_pairs(primary.kills, secondary.kills)
                 merged = _merge_pair(primary, secondary, all_pairs, kill_pairs)
+                if merged.players_observed > MERGE_MAX_UNION_PLAYERS:
+                    # Impossible union -> refuse to chain further; both views stay on the board
+                    # (the same conservative outcome as never having merged this pair).
+                    continue
                 print(f"  [merge] {secondary.match_id} ({secondary.kill_count} kills) merged into "
                       f"{merged.match_id} -> {merged.kill_count} kills, "
                       f"{merged.players_observed} players "
