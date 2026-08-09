@@ -516,6 +516,16 @@ GAME_STATE_END_MIN_READS       = 1       # confirmations before persisting a gam
                                          # (~20s at the 10s cadence) would miss fast-requeue wins -- the
                                          # exact case this work targets. Latch still needs 2 ABSENT reads
                                          # to clear, so a single dropped read can't cause a re-emit.
+SPECTATE_HEARTBEAT_SECONDS     = 30      # while dead-spectating, persist a 'spectate' continuity row
+                                         # to match_boundaries this often. Spectating = still INSIDE
+                                         # the current game, but the squads state machine is gated
+                                         # during spectate, so without these rows a death->spectate->
+                                         # respawn cycle leaves a 400s+ hole in the continuity trail
+                                         # and the gap cut fires mid-game (2026-08-09: 22 of 52
+                                         # same-streamer 180-600s-gap pairs were ONE game split in
+                                         # two). match_detector's corridor stitcher bridges lulls
+                                         # spanned by spectate rows. 30s beats the stitcher's needs
+                                         # (the end-screen check runs every 10s while spectating).
 GAME_STATE_MIN_FRAME_HEIGHT = 720        # min height for the begin/end SCREEN-text reads. Much lower
                                          # than SQUADS_MIN_FRAME_HEIGHT (900): the squads COUNTER is a
                                          # tiny HUD glyph that needs 900p, but the begin/end BANNERS

@@ -57,6 +57,24 @@ _RE_PLACED   = re.compile(r"plac[e3]d", re.I)
 _RE_PLACEMENT = re.compile(r"plac[e3]d?\s*#?\s*0*(\d{1,2})|#\s*0*(\d{1,2})\s*plac[e3]d?", re.I)
 
 # ---------------------------------------------------------------------------
+# LOBBY screen (2026-08-09; tuned on a live in-queue exemplar, Rokuro_uk). Streamers skip the
+# post-game RP summary in seconds (often requeueing straight FROM spectate), so game_end rows are
+# sparse -- but between games they SIT in the lobby through queue time, so the lobby is the
+# reliable "previous game is over" boundary. Detectable anchors:
+#   top tab bar   : PLAY | CHALLENGES | PASSES | LEGEND LOCKER | STORE
+#   bottom-left   : RANKED/TRIOS box with "Matchmaking..." / "N Players in Queue" when queued
+#   bottom-center : READY (idle) / CANCEL (queued) button
+# The END screen's tab bar shares PASSES (DEATH RECAP | SUMMARY | EXPERIENCE | PASSES), so lobby
+# REQUIRES >=1 hit from the lobby-ONLY tab words (CHALLENGES / LOCKER / STORE) and >=2 hits total.
+_R_LOBBY_TOP = (0.20, 0.00, 1.00, 0.07)
+_R_LOBBY_BOT = (0.00, 0.76, 0.55, 1.00)
+_RE_CHALLENGES = re.compile(r"chall[e3]ng", re.I)                 # [CHALLENG]ES
+_RE_LOCKER     = re.compile(r"l[o0]ck[e3]r", re.I)                # LEGEND [LOCKER]
+_RE_STORE      = re.compile(r"st[o0]r[e3]", re.I)                 # [STORE]
+_RE_READYBTN   = re.compile(r"r[e3]ady|canc[e3]l", re.I)          # READY / CANCEL button
+_RE_MATCHMK    = re.compile(r"matchmak|[il1]n\s*qu[e3]u", re.I)   # Matchmaking / N Players in Queue
+
+# ---------------------------------------------------------------------------
 # POST-MATCH SUMMARY / EXPERIENCE end screen (bead 0ef, validated 2026-08-04).
 # The REAL end-of-game screen is the RP-breakdown summary, not the transient 'SQUAD ELIMINATED'
 # banner the earlier _R_MIDBAN detector hunted (which almost never caught anything). Captured
@@ -186,7 +204,7 @@ def _crop(frame, region):
 
 def read_game_state(frame_bgra, ocr_region):
     """Return (state, confidence, raw) where:
-        state ∈ {"begin", "end", "unknown"}
+        state ∈ {"begin", "lobby", "unknown"}
         confidence = count of independent anchors that matched (0..N)
         raw        = the OCR text that drove the decision (for logging/debug)
 
@@ -194,9 +212,9 @@ def read_game_state(frame_bgra, ocr_region):
 
     "begin"  = a pre-drop screen (dropship rank-distribution OR legend-select) -> START of a new
                match; the precise, pre-first-kill boundary.
-    "end"    = a squad-eliminated / placement screen (best-effort; corroboration only until C4
-               validates it against real exemplars).
-    "unknown"= no boundary screen recognised (active play, lobby, loading, or an unreadable frame).
+    "lobby"  = the main lobby (tab bar + ready/matchmaking anchors) -> the PREVIOUS game is over;
+               the reliable cut when the RP summary was skipped too fast for read_end_screen.
+    "unknown"= no boundary screen recognised (active play, loading, or an unreadable frame).
                In-match vs lobby is resolved by the caller via read_squads_left, not here.
     """
     if frame_bgra is None or frame_bgra.size == 0:
@@ -213,6 +231,20 @@ def read_game_state(frame_bgra, ocr_region):
     if begin_hits:
         raw = " | ".join(t.strip() for t in (center, bot, left) if t.strip())
         return "begin", begin_hits, raw[:200]
+
+    # --- lobby: tab bar (lobby-only words) + ready/cancel/matchmaking corroboration ---
+    ltop = ocr_region(_crop(frame_bgra, _R_LOBBY_TOP))
+    lbot = ocr_region(_crop(frame_bgra, _R_LOBBY_BOT))
+    strong = 0   # words that exist ONLY on the lobby tab bar
+    if _RE_CHALLENGES.search(ltop): strong += 1
+    if _RE_LOCKER.search(ltop):     strong += 1
+    if _RE_STORE.search(ltop):      strong += 1
+    weak = 0     # corroborating but reusable elsewhere (queue box also shows during spectate)
+    if _RE_READYBTN.search(lbot):   weak += 1
+    if _RE_MATCHMK.search(lbot):    weak += 1
+    if strong >= 1 and strong + weak >= 2:
+        raw = " | ".join(t.strip() for t in (ltop, lbot) if t.strip())
+        return "lobby", strong + weak, raw[:200]
 
     # End detection moved to read_end_screen (2026-08-04): the real end screen is the post-match
     # SUMMARY/EXPERIENCE screen (validated anchors), not the transient banner the old _R_MIDBAN /

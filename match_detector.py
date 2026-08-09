@@ -36,6 +36,24 @@ LEGACY_CONF = 0.5       # assigned to rows without a confidence column
 BOUNDARY_CONT_EDGE_SECONDS  = 90    # a squads_read must sit within this of BOTH lull edges to bridge it
 BOUNDARY_CONT_MAX_INTERREAD = 120   # and consecutive in-lull reads must be no further apart than this
 
+# Same-streamer squads-corridor stitch (death->spectate->respawn / kill-lull fragmentation fix,
+# 2026-08-09). A dead-then-resurrected streamer (or a long quiet phase with the HUD hidden behind
+# map/inventory/recap overlays) leaves a 400s+ hole in the continuity trail, so the gap cut fires
+# mid-game: 22 of 52 same-streamer 180-600s-gap pairs in the clean window were ONE game split in
+# two (squads resumed 18->13, 17->17, 19->19...). Stitch fragments back when the squads counter
+# resumes CONSISTENTLY across the cut and nothing proves a new game started in between.
+STITCH_MAX_GAP_SECONDS    = 600  # beyond this, a requeue fits in the hole -> don't stitch
+STITCH_MAX_RESUME_SQUADS  = 15   # B's first read must be <= this: a NEW game's first persisted
+                                 # read is ~never <=15 (that needs 5+ min of failed reads from 20),
+                                 # while a mid-game continuation usually is. Kills the false-stitch
+                                 # corridor where a 17->20 requeue is invisible to the reset
+                                 # detector (jumps <5 are ignored) and B's early reads are missed.
+STITCH_EDGE_SECONDS       = 45   # how far past a fragment edge the corridor values may sit
+STITCH_MAX_MATCH_SECONDS  = 1500 # stitched span may not exceed a real game (~25min; same bound as
+                                 # _split_chunk_recursive max_duration). Without this, chains of
+                                 # individually-plausible links compounded into 27-45min "matches"
+                                 # spanning two games whose begin/reset rows were missed.
+
 # Cross-streamer merge: two streamers in the same lobby each produce a match record of the
 # same real game (their feeds overlap wherever the same kills were visible to both). Merge
 # criteria below; confirmed real example: Zuni & Matafe_ 2026-07-02 09:38-09:44, same kills
@@ -455,16 +473,25 @@ def detect_matches_from_db(
 def _load_boundaries(conn: sqlite3.Connection) -> dict:
     """Read observed game-state signals from match_boundaries (bead 0ef, C5).
 
-    Returns {streamer: {'cuts': [datetime], 'rt': [datetime], 'rv': [int|None]}} where:
-      cuts = game_begin timestamps -- the validated new-match boundary (precedes first kill).
-      rt/rv = squads_read continuity trail (times + squads-left values) proving the HUD was present.
+    Returns {streamer: {'cuts': [datetime], 'rt': [datetime], 'rv': [int|None],
+                        'vetoes': [datetime], 'spect': [datetime]}} where:
+      cuts   = game_begin + lobby timestamps -- validated new-match boundaries (a lobby screen
+               between two kill groups separates games even when the skipped RP summary was
+               never caught; streamers leave the end screen in seconds but SIT in the lobby).
+      rt/rv  = squads_read/squad_wipe continuity trail (times + squads-left values) proving the
+               HUD was present.
+      vetoes = cuts + squads_reset times: any of these between two fragments proves a NEW game
+               started -- used to refuse the same-streamer corridor stitch.
+      spect  = spectate heartbeat times: the stream was dead-spectating its own lobby = still
+               inside ONE game (supports stitching/bridging a kill lull).
     Table absent (pre-0ef DB) -> {} so the caller falls back to pure GAP_SECONDS.
     """
     out: dict = {}
     try:
         rows = conn.execute(
             "SELECT streamer, timestamp, kind, squads_after FROM match_boundaries "
-            "WHERE kind IN ('game_begin', 'squads_read') ORDER BY timestamp ASC"
+            "WHERE kind IN ('game_begin', 'lobby', 'squads_read', 'squad_wipe', "
+            "               'squads_reset', 'spectate') ORDER BY timestamp ASC"
         ).fetchall()
     except sqlite3.OperationalError:
         return out
@@ -472,10 +499,15 @@ def _load_boundaries(conn: sqlite3.Connection) -> dict:
         t = _parse_ts(ts_str)
         if not t:
             continue
-        d = out.setdefault(streamer, {"cuts": [], "rt": [], "rv": []})
-        if kind == "game_begin":
+        d = out.setdefault(streamer, {"cuts": [], "rt": [], "rv": [], "vetoes": [], "spect": []})
+        if kind in ("game_begin", "lobby"):
             d["cuts"].append(t)
-        else:
+            d["vetoes"].append(t)
+        elif kind == "squads_reset":
+            d["vetoes"].append(t)
+        elif kind == "spectate":
+            d["spect"].append(t)
+        else:  # squads_read / squad_wipe
             d["rt"].append(t)
             d["rv"].append(sq)
     return out
@@ -586,6 +618,88 @@ def _squads_span_continuous(rt: list, rv: list, prev: datetime, ts: datetime) ->
     return True
 
 
+def _concat_same_streamer(a: Match, b: Match) -> Match:
+    """Rejoin two fragments of ONE game from the SAME stream (same clock -- no skew shift)."""
+    kills = sorted(a.kills + b.kills, key=lambda k: k.timestamp)
+    for order, k in enumerate(kills, start=1):
+        k.kill_order = order
+    return Match(
+        match_id=a.match_id, streamer=a.streamer,
+        start_time=kills[0].timestamp, end_time=kills[-1].timestamp,
+        kills=kills, merged_from=a.merged_from + b.merged_from,
+        fingerprints=a.fingerprints + b.fingerprints,
+    )
+
+
+def _squads_corridor_stitch(mts: list[Match], b: Optional[dict]) -> list[Match]:
+    """Stitch same-streamer fragments split by a kill lull the continuity trail couldn't bridge
+    (dead-spectate gates squads reads; map/inventory/recap overlays fail them -> 400s+ holes).
+
+    Two adjacent fragments are ONE game when:
+      * the gap is <= STITCH_MAX_GAP_SECONDS,
+      * no game_begin / lobby / squads_reset row sits between them (veto = observed new game),
+      * EITHER a spectate heartbeat sits in the gap (dead-spectating = still in this game),
+        OR the squads corridor is consistent: B's first read <= min(A's last + 1,
+        STITCH_MAX_RESUME_SQUADS) -- the counter kept draining through the lull.
+    """
+    if not b or len(mts) < 2:
+        return mts
+    rt, rv = b["rt"], b["rv"]
+    vetoes = sorted(b.get("vetoes", []))
+    spect = b.get("spect", [])
+    edge = timedelta(seconds=STITCH_EDGE_SECONDS)
+
+    def _val_before(t0, t1):
+        """last non-None squads value in [t0, t1]"""
+        i = bisect.bisect_right(rt, t1) - 1
+        while i >= 0 and rt[i] >= t0:
+            if rv[i] is not None:
+                return rv[i]
+            i -= 1
+        return None
+
+    def _val_after(t0, t1):
+        """first non-None squads value in [t0, t1]"""
+        i = bisect.bisect_left(rt, t0)
+        while i < len(rt) and rt[i] <= t1:
+            if rv[i] is not None:
+                return rv[i]
+            i += 1
+        return None
+
+    out = [mts[0]]
+    for nxt in mts[1:]:
+        cur = out[-1]
+        gap = (nxt.start_time - cur.end_time).total_seconds()
+        ok = False
+        if (0 <= gap <= STITCH_MAX_GAP_SECONDS
+                and (nxt.end_time - cur.start_time).total_seconds() <= STITCH_MAX_MATCH_SECONDS):
+            i = bisect.bisect_right(vetoes, cur.end_time)
+            vetoed = i < len(vetoes) and vetoes[i] <= nxt.start_time
+            if not vetoed:
+                j = bisect.bisect_right(spect, cur.end_time)
+                if j < len(spect) and spect[j] <= nxt.start_time:
+                    ok = True   # observed dead-spectate inside the lull = same game
+                else:
+                    last_a = _val_before(cur.start_time - edge, cur.end_time + edge)
+                    first_b = _val_after(nxt.start_time - edge, nxt.end_time + edge)
+                    if (last_a is not None and first_b is not None
+                            and first_b <= min(last_a + 1, STITCH_MAX_RESUME_SQUADS)):
+                        ok = True
+        if ok:
+            joined = _concat_same_streamer(cur, nxt)
+            # Same plausibility cap as cross-streamer merging: a union beyond a physical lobby
+            # means the stream itself is anomalous (e.g. an observer/restream view racking up
+            # 60+ kills in minutes) -- keep the fragments split, exactly as before the stitcher.
+            if joined.players_observed > MERGE_MAX_UNION_PLAYERS:
+                out.append(nxt)
+            else:
+                out[-1] = joined
+        else:
+            out.append(nxt)
+    return out
+
+
 def _build_matches(
     by_streamer: dict,
     gap_seconds: int,
@@ -608,10 +722,11 @@ def _build_matches(
     for streamer, events in by_streamer.items():
         events.sort(key=lambda x: x[0])
         b = (boundaries or {}).get(streamer)
-        cuts = b["cuts"] if b else []          # observed game_begin boundaries for this streamer
+        cuts = b["cuts"] if b else []          # observed game_begin/lobby boundaries for this streamer
         rt   = b["rt"]   if b else []          # squads_read continuity times
         rv   = b["rv"]   if b else []          # squads_read continuity values
         current_events: list[tuple[datetime, dict]] = []
+        streamer_matches: list[Match] = []
 
         def _flush(event_chunk: list[tuple[datetime, dict]]) -> None:
             # Apply recursive stitch splitter
@@ -641,7 +756,7 @@ def _build_matches(
                     )
                     for ts, d in chunk if d.get("_fp")
                 ]
-                matches.append(Match(
+                streamer_matches.append(Match(
                     match_id=match_id, streamer=streamer,
                     start_time=start, end_time=end, kills=kill_events,
                     fingerprints=fingerprints,
@@ -663,6 +778,10 @@ def _build_matches(
                         current_events = []
             current_events.append((ts, data))
         _flush(current_events)
+        # Rejoin fragments of one game the gap cut split (dead-spectate / HUD-hidden kill
+        # lulls) before the cross-streamer merge sees them.
+        streamer_matches.sort(key=lambda m: m.start_time)
+        matches.extend(_squads_corridor_stitch(streamer_matches, b))
 
     matches = merge_cross_streamer_matches(matches)
     matches = [m for m in matches if m.kill_count >= min_kills]

@@ -752,13 +752,15 @@ class ChannelWorker(threading.Thread):
         self._end_pending_ts: float = 0.0        # wall-clock when the end screen was FIRST seen
         self._in_end: bool = False               # inside an emitted end span (debounce latch)
         self._end_absent_n: int = 0              # consecutive non-end reads; clears _in_end
-        # Spectate/death (batch #1): while dead-spectating a teammate, the on-screen killfeed is the
-        # SPECTATED game's, not this streamer's -> _spectating gates OFF killfeed logging so a dead
-        # streamer's match isn't polluted with kills that happened after they died. Cleared after a
-        # couple non-spectate reads (revive back to gameplay, or the next game).
+        # Spectate/death: while dead-spectating, the killfeed KEEPS being logged (same-lobby kills
+        # that belong in this match -- see _write_events) but the SQUADS state machine is gated
+        # (its wipes/placement would mis-attribute). Cleared after a couple non-spectate reads
+        # (revive back to gameplay, or the next game).
         self._spectating: bool = False
         self._spectate_absent_n: int = 0
         self._last_squads_persist: float = 0.0   # throttle for the squads_read continuity heartbeat
+        self._last_spectate_persist: float = 0.0 # throttle for the 'spectate' continuity heartbeat
+        self._in_lobby: bool = False             # debounce latch: one 'lobby' boundary per lobby visit
 
     def stop(self):
         self._stop.set()
@@ -1079,6 +1081,7 @@ class ChannelWorker(threading.Thread):
                             # A readable squads HUD proves an ACTIVE match -> any begin span is over.
                             # Clear the begin latch + game-state candidate so the NEXT begin re-fires.
                             self._in_begin = False
+                            self._in_lobby = False
                             self._gs_pending = ""
                             self._gs_pending_n = 0
                             self._gs_unknown_n = 0
@@ -1447,6 +1450,7 @@ class ChannelWorker(threading.Thread):
             _gts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self._gs_pending_ts or now))
             if self._gs_pending == "begin" and not self._in_begin:
                 self._in_begin = True   # latch: one game_begin per begin span
+                self._in_lobby = False  # entering the next game -> allow the NEXT lobby to re-fire
                 print(f"[GameState:{self.streamer}] begin screen -> new match boundary (conf={gconf})")
                 try:
                     import db_log
@@ -1455,6 +1459,22 @@ class ChannelWorker(threading.Thread):
                 except Exception as _e:
                     if os.environ.get("SQUADS_DEBUG"):
                         print(f"[SqDbg:{self.streamer}] game_begin persist error: {_e}")
+            elif self._gs_pending == "lobby" and not self._in_lobby:
+                # Main-lobby screen (2026-08-09): the reliable "previous game is over" cut.
+                # Streamers skip the RP summary in seconds (often requeueing straight from
+                # spectate), so game_end rows are sparse -- but between games they SIT here
+                # through queue time. match_detector uses lobby rows as cuts AND as vetoes
+                # against the same-streamer corridor stitch. One row per lobby visit
+                # (_in_lobby latch; cleared by an in-match squads read or the next begin).
+                self._in_lobby = True
+                print(f"[GameState:{self.streamer}] lobby screen -> previous game over (conf={gconf})")
+                try:
+                    import db_log
+                    db_log.insert_boundary(self.streamer, _gts, "lobby",
+                                           source="screen_text", raw=graw)
+                except Exception as _e:
+                    if os.environ.get("SQUADS_DEBUG"):
+                        print(f"[SqDbg:{self.streamer}] lobby persist error: {_e}")
             # NOTE: end detection moved OUT of this method to _check_end_screen (bead 0ef, 2026-08-04):
             # the real end screen is the post-match SUMMARY/EXPERIENCE screen, which appears while the
             # squads counter is still readable (death-spectate), so it can't be gated behind sq-is-None.
@@ -1485,7 +1505,22 @@ class ChannelWorker(threading.Thread):
             self._spectate_absent_n = 0
             if not self._spectating:
                 self._spectating = True
-                print(f"[GameState:{self.streamer}] spectate/death -> suppressing killfeed logging")
+                print(f"[GameState:{self.streamer}] spectate/death -> gating squads reads")
+            # Continuity heartbeat (2026-08-09): dead-spectating = still INSIDE this game, but the
+            # squads machine is gated during spectate, so the boundary trail goes dark for the whole
+            # death->spectate->respawn cycle and the gap cut fires mid-game (22 wrongful splits
+            # measured). Persist a 'spectate' row so match_detector's corridor stitcher can bridge
+            # the lull. This check runs every GAME_STATE_END_INTERVAL_SECONDS while spectating.
+            if now - self._last_spectate_persist >= SPECTATE_HEARTBEAT_SECONDS:
+                try:
+                    import db_log
+                    db_log.insert_boundary(self.streamer,
+                        time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+                        "spectate", source="screen_text")
+                    self._last_spectate_persist = now
+                except Exception as _e:
+                    if os.environ.get("SQUADS_DEBUG"):
+                        print(f"[SqDbg:{self.streamer}] spectate persist error: {_e}")
         else:
             self._spectate_absent_n += 1
             if self._spectating and self._spectate_absent_n >= 2:
