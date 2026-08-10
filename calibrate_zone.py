@@ -43,6 +43,7 @@ from config import (
     AUTO_CALIBRATE_MAX_CONCURRENT, AUTO_CALIBRATE_PAD_X_FRAC, AUTO_CALIBRATE_PAD_Y_FRAC,
     AUTO_CALIBRATE_RANKED_WAIT_FRAMES, AUTO_CALIBRATE_VERIFY_SAMPLES,
     AUTO_CALIBRATE_KILLFEED_HEIGHT_FRAC, AUTO_CALIBRATE_MIN_KILLFEED_LINES,
+    AUTO_CALIBRATE_MIN_ZONE_HEIGHT_FRAC,
     AUTO_CALIBRATE_CONFIRM_OVERLAP, KILLFEED_TOP_MAX_FRAC, KILLFEED_MAX_SPAN_FRAC,
     CALIBRATION_CACHE_PATH, CALIBRATE_VISION_MODEL, DETECT_MIN_LINES, STREAMER_SEARCH_ZONES,
     CALIBRATE_LOCAL_OCR,
@@ -174,12 +175,30 @@ def _save_cache(cache: dict) -> None:
     os.replace(tmp, CALIBRATION_CACHE_PATH)
 
 
+def _zone_usable(zone) -> bool:
+    """A zone shorter than AUTO_CALIBRATE_MIN_ZONE_HEIGHT_FRAC (~3 killfeed lines) is a sliver
+    that misses most of the feed -- strictly worse than the generic box. Enforced at derive,
+    commit, AND cache read (the read path auto-heals bad entries locked before this guard:
+    75/295 cached zones were slivers on 2026-08-09; Gild ran 85% blank IN GAME on one)."""
+    return (isinstance(zone, dict)
+            and (zone.get("y1_frac", 0.0) - zone.get("y0_frac", 0.0))
+            >= AUTO_CALIBRATE_MIN_ZONE_HEIGHT_FRAC)
+
+
 def get_cached_zone(streamer: str) -> dict | None:
     with _cache_lock:
         entry = _load_cache()["zones"].get(streamer)
     if entry is None:
         return None
-    return {k: entry[k] for k in ("x0_frac", "x1_frac", "y0_frac", "y1_frac")}
+    zone = {k: entry[k] for k in ("x0_frac", "x1_frac", "y0_frac", "y1_frac")}
+    if not _zone_usable(zone):
+        # Sliver entry from before the min-height guard -- ignore it so the worker starts on
+        # the generic box and live recalibration re-locks a correct zone. Entry left in place
+        # (harmless); a confirmed re-lock overwrites it.
+        print(f"[Calibrate:{streamer}] Ignoring cached SLIVER zone {zone} "
+              f"(height < {AUTO_CALIBRATE_MIN_ZONE_HEIGHT_FRAC}) -> generic box + recalibrate.")
+        return None
+    return zone
 
 
 def _store_cached_zone(streamer: str, zone: dict, rounds_used: int, frame_w: int, frame_h: int) -> None:
@@ -617,6 +636,11 @@ def _run_calibration(
         if candidate is None:
             break
         candidate = _tighten_against_contaminants(candidate, contaminants, content_x0, content_w, frame_h)
+        if not _zone_usable(candidate):
+            print(f"[Calibrate:{streamer}] Tightening collapsed the zone to a sliver "
+                  f"{candidate} -- rejecting this round (contaminant sits too close below "
+                  f"the feed to separate).")
+            break
 
         prev_zone, prev_n_killfeed = candidate, len(killfeed_regions)
         zone = candidate
@@ -690,6 +714,10 @@ def attempt_calibration_from_frame(
         if zone is None:
             return None
         zone = _tighten_against_contaminants(zone, contaminants, content_x0, content_w, frame_h)
+        if not _zone_usable(zone):
+            print(f"[Calibrate:{streamer}] Live candidate collapsed to a sliver {zone} after "
+                  f"contaminant tightening -- rejecting this attempt.")
+            return None
         print(f"[Calibrate:{streamer}] Candidate zone from live frame: {zone} "
               f"(killfeed lines={len(killfeed_regions)}, other={labels})")
         return zone
@@ -713,6 +741,11 @@ def zones_overlap(z1: dict, z2: dict) -> bool:
 def commit_calibrated_zone(streamer: str, zone: dict, frame_w: int, frame_h: int) -> None:
     """Persist a CONFIRMED zone to the cache (called by the worker only after two independent
     attempts agreed via zones_overlap)."""
+    if not _zone_usable(zone):
+        # Last-resort guard: never lock a sliver (see _zone_usable). Upstream rejections should
+        # make this unreachable, but a locked sliver silently blinds the stream for good.
+        print(f"[Calibrate:{streamer}] REFUSING to lock sliver zone {zone}.")
+        return
     _store_cached_zone(streamer, zone, 2, frame_w, frame_h)
     print(f"[Calibrate:{streamer}] Zone CONFIRMED and locked: {zone}")
 

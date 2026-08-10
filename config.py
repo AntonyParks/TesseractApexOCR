@@ -247,6 +247,20 @@ AUTO_CALIBRATE_MAX_ATTEMPTS     = 10   # Give up for THIS run after this many at
 # be mislabeled 'killfeed'. So a zone is only LOCKED after TWO independent attempts (>= a minute
 # apart) agree on an overlapping zone — a one-off mislabel won't reproduce and lock. Until then the
 # streamer stays on the generic box.
+AUTO_CALIBRATE_MIN_ZONE_HEIGHT_FRAC = 0.10  # Reject/ignore zones shorter than this (~3 killfeed
+                                            # lines). _tighten_against_contaminants could collapse a
+                                            # zone to y0+0.02 and lock the sliver FOREVER (75 of 295
+                                            # cached zones were < 0.10 tall on 2026-08-09; Gild ran
+                                            # 85% blank IN GAME on a 0.04-tall zone). A sliver is
+                                            # strictly worse than the generic box. Enforced at:
+                                            # derive/tighten, commit, AND the cache read path (which
+                                            # auto-heals existing bad entries -- they fall back to
+                                            # the generic box and live recalibration re-locks).
+ZONE_HEALTH_BLANK_PCT             = 90  # Live zone-health monitor: a calibrated zone yielding this
+ZONE_HEALTH_MIN_FRAMES            = 200 # %+ blank frames over this many frames, while the squads
+ZONE_HEALTH_INGAME_WINDOW_SECONDS = 300 # HUD proved IN-GAME within this window, is a zone that
+                                        # misses the feed (bad lock / streamer layout change) ->
+ZONE_HEALTH_COOLDOWN_SECONDS      = 1800 # drop it + recalibrate live. Cooldown stops flapping.
 AUTO_CALIBRATE_MIN_KILLFEED_LINES = 2  # Min killfeed regions in one frame for that attempt to count
 AUTO_CALIBRATE_CONFIRM_OVERLAP    = 0.5  # Min y-overlap fraction between two attempts to confirm
 # COVERAGE GUARD: the Apex killfeed always STARTS in the upper-right band (hand-verified zones top

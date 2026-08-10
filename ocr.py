@@ -27,7 +27,7 @@ import pytesseract
 from config import *
 from calibrate_zone import (
     resolve_static_zone, attempt_calibration_from_frame,
-    zones_overlap, commit_calibrated_zone, BYPASS,
+    zones_overlap, commit_calibrated_zone, invalidate_cached_zone, BYPASS,
 )
 from crop_saver import CropSaver
 from database import PlayerDatabase
@@ -761,6 +761,7 @@ class ChannelWorker(threading.Thread):
         self._last_squads_persist: float = 0.0   # throttle for the squads_read continuity heartbeat
         self._last_spectate_persist: float = 0.0 # throttle for the 'spectate' continuity heartbeat
         self._in_lobby: bool = False             # debounce latch: one 'lobby' boundary per lobby visit
+        self._last_zone_drop: float = 0.0        # zone-health monitor cooldown (survives reconnects)
 
     def stop(self):
         self._stop.set()
@@ -971,6 +972,8 @@ class ChannelWorker(threading.Thread):
         _frames_skipped = 0      # frames where killfeed was blank   → OCR skipped
         _last_stats_ts  = time.time()
         _STATS_INTERVAL = 60     # seconds between stats log lines
+        _zh_active = _zh_skipped = 0   # zone-health rolling window (accumulates across stats
+                                       # intervals; reset on each health evaluation)
 
         # Phase 2: OCR loop — continues on the same container
         try:
@@ -1387,6 +1390,38 @@ class ChannelWorker(threading.Thread):
                         print(f"[{self.streamer}] Frame stats: "
                               f"{_frames_active} active, {_frames_skipped} skipped "
                               f"({pct}% blank)")
+                        # Zone-health monitor (2026-08-09): a calibrated zone yielding ~all-blank
+                        # frames while the squads HUD proves this stream is IN GAME is a zone that
+                        # misses the feed (a sliver lock, or the streamer moved their layout).
+                        # Cached zones were previously trusted FOREVER -- Gild ran 85% blank in
+                        # game for days on a 0.04-tall zone. Drop the zone, fall back to the
+                        # generic box, and let live recalibration re-lock a correct one (the
+                        # two-agreement lock + sliver guards prevent a bad re-lock).
+                        _zh_active += _frames_active
+                        _zh_skipped += _frames_skipped
+                        if _zh_active + _zh_skipped >= ZONE_HEALTH_MIN_FRAMES:
+                            _zh_total = _zh_active + _zh_skipped
+                            _zh_blank = 100.0 * _zh_skipped / _zh_total
+                            _in_game = (self._last_squads_persist > 0
+                                        and now - self._last_squads_persist
+                                        <= ZONE_HEALTH_INGAME_WINDOW_SECONDS)
+                            if (isinstance(self._search_zone, dict) and _in_game
+                                    and _zh_blank >= ZONE_HEALTH_BLANK_PCT
+                                    and now - self._last_zone_drop >= ZONE_HEALTH_COOLDOWN_SECONDS):
+                                print(f"[ZoneHealth:{self.streamer}] {_zh_blank:.0f}% blank over "
+                                      f"{_zh_total} frames while IN GAME -> zone "
+                                      f"{self._search_zone} misses the feed. Dropping to the "
+                                      f"generic box and recalibrating.")
+                                try:
+                                    invalidate_cached_zone(self.streamer)
+                                except Exception as _e:
+                                    print(f"[ZoneHealth:{self.streamer}] invalidate error: {_e}")
+                                self._search_zone = None
+                                self._calib_needed = True
+                                self._calib_attempts = 0
+                                self._calib_candidate = None
+                                self._last_zone_drop = now
+                            _zh_active = _zh_skipped = 0
                         _frames_active = _frames_skipped = 0
                         _last_stats_ts = now
 
