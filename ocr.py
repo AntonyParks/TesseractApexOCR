@@ -1767,6 +1767,26 @@ def main():
     elo_rebuilder = None
     if ELO_AUTOREBUILD:
         import subprocess
+        # Orphan reaper (2026-08-10): the rebuilder is our CHILD, terminated on graceful shutdown
+        # -- but a force-killed ocr.py (deploys, crashes) orphans it on Windows, and the respawned
+        # ocr.py then spawns ANOTHER. Four accumulated rebuilders were caught racing on the same
+        # elo.db.rebuilding temp file ("no such table" crashes + 4x rebuild CPU). ocr.py is the
+        # sole legitimate spawner, so ANY pre-existing elo_autorebuild process at our startup is
+        # an orphan: kill them before spawning ours.
+        try:
+            _reap = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
+                 "Where-Object { $_.CommandLine -match 'elo_autorebuild' } | "
+                 "ForEach-Object { Stop-Process -Id $_.ProcessId -Force; $_.ProcessId }"],
+                capture_output=True, text=True, timeout=30,
+            )
+            _reaped = [p for p in (_reap.stdout or "").split() if p.strip().isdigit()]
+            if _reaped:
+                print(f"[main] reaped {len(_reaped)} orphaned elo_autorebuild process(es): "
+                      f"pids {', '.join(_reaped)}")
+        except Exception as e:
+            print(f"[main] orphan-rebuilder reap failed ({e}) — continuing")
         try:
             elo_rebuilder = subprocess.Popen(
                 [sys.executable, "-u", "elo_autorebuild.py",
