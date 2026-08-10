@@ -663,6 +663,13 @@ def _has_non_latin_script(text: str) -> bool:
     return False
 
 
+# Mode-drop cooldown: usernames dropped mid-session for playing an UNRANKED mode (Mixtape/TDM),
+# with the epoch until which rotation must not re-pick them. Without this, the dead-worker
+# rotation would re-select the same streamer immediately (they stay in the ranked top-N list)
+# and burn a worker slot re-discovering the same Mixtape session.
+_MODE_DROP_UNTIL: dict[str, float] = {}
+
+
 class ChannelWorker(threading.Thread):
     """Watches one Twitch channel: auto-detects killfeed, then OCRs and writes to SQLite."""
 
@@ -762,6 +769,8 @@ class ChannelWorker(threading.Thread):
         self._last_spectate_persist: float = 0.0 # throttle for the 'spectate' continuity heartbeat
         self._in_lobby: bool = False             # debounce latch: one 'lobby' boundary per lobby visit
         self._last_zone_drop: float = 0.0        # zone-health monitor cooldown (survives reconnects)
+        self._last_ranked_recheck: float = 0.0   # mid-session ranked-badge recheck throttle
+        self._ranked_recheck_fails: int = 0      # consecutive failed rechecks (success resets)
 
     def stop(self):
         self._stop.set()
@@ -1216,6 +1225,40 @@ class ChannelWorker(threading.Thread):
                         killfeed_lines     = new_regions
                         max_width_upscaled = max(r["width"] for r in killfeed_lines) * 2
                         _frames_active    += 1
+                        # Mid-session ranked-mode recheck (2026-08-10): the startup badge gate
+                        # never re-runs, so a streamer switching to Mixtape/TDM kept feeding
+                        # respawn kills into the BR survival ELO (5.1% of era kills). Sample the
+                        # badge ONLY on kill-active frames (in-game HUD present -- a lobby/menu
+                        # frame lacks the badge legitimately and must not count). Sustained
+                        # absence -> unranked mode -> drop & rotate; cooldown stops rotation
+                        # from re-picking the same streamer's Mixtape session.
+                        if (RANKED_STREAMS_ONLY
+                                and now - self._last_ranked_recheck >= RANKED_RECHECK_INTERVAL_SECONDS):
+                            self._last_ranked_recheck = now
+                            try:
+                                _rk_ok = is_ranked_game(frame_bgra, fw_cur, fh_cur)
+                            except Exception:
+                                _rk_ok = True   # a failed read is not evidence of a mode switch
+                            if _rk_ok:
+                                self._ranked_recheck_fails = 0
+                            else:
+                                self._ranked_recheck_fails += 1
+                                print(f"[{self.streamer}] ranked-badge recheck: absent on a "
+                                      f"kill-active frame "
+                                      f"({self._ranked_recheck_fails}/{RANKED_RECHECK_FAILS_TO_DROP})")
+                                if self._ranked_recheck_fails >= RANKED_RECHECK_FAILS_TO_DROP:
+                                    print(f"[{self.streamer}] No ranked badge across "
+                                          f"{self._ranked_recheck_fails} consecutive in-game checks "
+                                          f"-> unranked mode (Mixtape/TDM). Dropping, rotating to "
+                                          f"another streamer; cooldown "
+                                          f"{RANKED_MODE_DROP_COOLDOWN_SECONDS // 60}min.")
+                                    _MODE_DROP_UNTIL[self.username] = (
+                                        time.time() + RANKED_MODE_DROP_COOLDOWN_SECONDS)
+                                    try:
+                                        container.close()
+                                    except Exception:
+                                        pass
+                                    return
 
                     # Live auto-calibration: while this streamer has no zone yet, fire one Claude
                     # classification on the current candidate regions ~once a minute (only when
@@ -1871,8 +1914,12 @@ def main():
                         try:
                             active = {ww.username for ww in workers if ww.is_alive()}
                             fresh = get_top_apex_streams(top_n + 10, ranked_only=RANKED_STREAMS_ONLY)
+                            # Skip streamers recently dropped for playing an unranked mode
+                            # (Mixtape/TDM) -- re-picking them just re-discovers the same session.
+                            _now = time.time()
                             replacement = next(
-                                (u for u in fresh if u not in active),
+                                (u for u in fresh
+                                 if u not in active and _MODE_DROP_UNTIL.get(u, 0.0) < _now),
                                 w.username,
                             )
                         except Exception as e:

@@ -530,6 +530,17 @@ GAME_STATE_END_MIN_READS       = 1       # confirmations before persisting a gam
                                          # (~20s at the 10s cadence) would miss fast-requeue wins -- the
                                          # exact case this work targets. Latch still needs 2 ABSENT reads
                                          # to clear, so a single dropped read can't cause a re-emit.
+RANKED_RECHECK_INTERVAL_SECONDS   = 90   # mid-session ranked-badge recheck cadence. The startup gate
+                                         # never re-ran, so a streamer switching to Mixtape/TDM kept
+                                         # feeding respawn kills into the BR survival ELO (measured
+                                         # 5.1% of era kills, 2026-08-10). Sampled ONLY on kill-active
+                                         # frames (in-game HUD present; lobby/menu frames prove
+                                         # nothing about mode).
+RANKED_RECHECK_FAILS_TO_DROP      = 3    # consecutive failed rechecks (>=3min of unranked-looking
+                                         # active play) -> drop this streamer and rotate to another.
+                                         # One occluded/odd frame never drops; success resets.
+RANKED_MODE_DROP_COOLDOWN_SECONDS = 1800 # don't re-pick a mode-dropped streamer for this long (they
+                                         # usually run several Mixtape games; re-check in 30min).
 SPECTATE_ZONE_Y1_EXTEND        = 0.15    # while dead-spectating, extend the killfeed search zone's
                                          # BOTTOM edge by this fraction of frame height (capped at
                                          # the generic box's 0.52). The spectate chrome (LIVE/
