@@ -1204,7 +1204,7 @@ class ChannelWorker(threading.Thread):
                         frame_bgra, fw_cur, fh_cur,
                         content_x0=self._content_x0,
                         content_x1=self._content_x1,
-                        search_zone=self._search_zone,
+                        search_zone=self._active_search_zone(),
                     )
                     if not new_regions:
                         # Killfeed region is blank — nothing to OCR this frame
@@ -1402,6 +1402,25 @@ class ChannelWorker(threading.Thread):
                 p.terminate()
             print(f"[{self.streamer}] Worker stopped. "
                   f"Crops saved: {self.crop_saver.saved}, skipped: {self.crop_saver.skipped} | Noise crops saved: {self.noise_crop_saver.saved}")
+
+    def _active_search_zone(self):
+        """The killfeed search zone for the CURRENT screen state.
+
+        The spectate view inserts chrome above the game (LIVE/SUMMARY tabs, SPECTATE/SQUAD
+        bar) that pushes the killfeed DOWN ~0.10-0.12 of frame height. Calibrated zones are
+        deliberately tight bands (~0.10 tall, to keep webcam/chat overlays out), so during
+        dead-spectate they clip most of the feed: measured 2026-08-09, 232 of 298 cached
+        zones have y1 < 0.40 while the spectate feed sits at ~0.26-0.40 (a real spectate
+        exemplar caught 1 of 5 visible lines). While _spectating, extend the zone's BOTTOM
+        edge so the shifted feed stays inside; the top stays put for the transition frames.
+        Streams on the generic box (zone None) already reach y 0.52 -- no change needed.
+        """
+        z = self._search_zone
+        if not self._spectating or not isinstance(z, dict):
+            return z
+        z2 = dict(z)
+        z2["y1_frac"] = min(z.get("y1_frac", 0.52) + SPECTATE_ZONE_Y1_EXTEND, 0.52)
+        return z2
 
     def _process_game_state(self, frame_bgra, now):
         """Read the begin/end screen-text state (detect_game_state) and persist match boundaries

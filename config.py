@@ -516,6 +516,13 @@ GAME_STATE_END_MIN_READS       = 1       # confirmations before persisting a gam
                                          # (~20s at the 10s cadence) would miss fast-requeue wins -- the
                                          # exact case this work targets. Latch still needs 2 ABSENT reads
                                          # to clear, so a single dropped read can't cause a re-emit.
+SPECTATE_ZONE_Y1_EXTEND        = 0.15    # while dead-spectating, extend the killfeed search zone's
+                                         # BOTTOM edge by this fraction of frame height (capped at
+                                         # the generic box's 0.52). The spectate chrome (LIVE/
+                                         # SUMMARY + SPECTATE/SQUAD bars) pushes the killfeed down
+                                         # ~0.10-0.12; tight calibrated zones (232/298 cached have
+                                         # y1 < 0.40) otherwise clip most spectated kills -- which
+                                         # are REAL same-lobby kills that belong in the match.
 SPECTATE_HEARTBEAT_SECONDS     = 30      # while dead-spectating, persist a 'spectate' continuity row
                                          # to match_boundaries this often. Spectating = still INSIDE
                                          # the current game, but the squads state machine is gated
