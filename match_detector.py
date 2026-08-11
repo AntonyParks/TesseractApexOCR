@@ -489,17 +489,18 @@ def _load_boundaries(conn: sqlite3.Connection) -> dict:
     out: dict = {}
     try:
         rows = conn.execute(
-            "SELECT streamer, timestamp, kind, squads_after FROM match_boundaries "
+            "SELECT streamer, timestamp, kind, squads_after, placement FROM match_boundaries "
             "WHERE kind IN ('game_begin', 'lobby', 'squads_read', 'squad_wipe', "
-            "               'squads_reset', 'spectate') ORDER BY timestamp ASC"
+            "               'squads_reset', 'spectate', 'game_end') ORDER BY timestamp ASC"
         ).fetchall()
     except sqlite3.OperationalError:
         return out
-    for streamer, ts_str, kind, sq in rows:
+    for streamer, ts_str, kind, sq, placement in rows:
         t = _parse_ts(ts_str)
         if not t:
             continue
-        d = out.setdefault(streamer, {"cuts": [], "rt": [], "rv": [], "vetoes": [], "spect": []})
+        d = out.setdefault(streamer, {"cuts": [], "rt": [], "rv": [],
+                                      "vetoes": [], "spect": [], "ends": []})
         if kind in ("game_begin", "lobby"):
             d["cuts"].append(t)
             d["vetoes"].append(t)
@@ -507,6 +508,20 @@ def _load_boundaries(conn: sqlite3.Connection) -> dict:
             d["vetoes"].append(t)
         elif kind == "spectate":
             d["spect"].append(t)
+        elif kind == "game_end":
+            # End-signal semantics differ by WHO the end applies to (2026-08-10):
+            #   placement=1 (victory banner / CHAMPIONS summary): the WIN ends the game for the
+            #     ENTIRE lobby -- no later kill can belong to this game. Hard cut + hard veto.
+            #   otherwise (squad-eliminated summary / transient death banner): only THIS
+            #     STREAMER's run ended. The lobby's game continues, and if they spectate we
+            #     rightly keep logging its kills -- so it must NOT hard-cut. It still vetoes
+            #     the squads-corridor stitch (soft veto): kills on both sides of a non-win end
+            #     with no spectate proof are two different games.
+            if placement == 1:
+                d["cuts"].append(t)
+                d["vetoes"].append(t)
+            else:
+                d["ends"].append(t)
         else:  # squads_read / squad_wipe
             d["rt"].append(t)
             d["rv"].append(sq)
@@ -637,15 +652,20 @@ def _squads_corridor_stitch(mts: list[Match], b: Optional[dict]) -> list[Match]:
 
     Two adjacent fragments are ONE game when:
       * the gap is <= STITCH_MAX_GAP_SECONDS,
-      * no game_begin / lobby / squads_reset row sits between them (veto = observed new game),
-      * EITHER a spectate heartbeat sits in the gap (dead-spectating = still in this game),
-        OR the squads corridor is consistent: B's first read <= min(A's last + 1,
-        STITCH_MAX_RESUME_SQUADS) -- the counter kept draining through the lull.
+      * no game_begin / lobby / squads_reset / WIN row sits between them (hard veto = an
+        observed new game or a whole-lobby game end),
+      * EITHER a spectate heartbeat sits in the gap (dead-spectating = still in this game;
+        this also overrides a non-win game_end in the gap -- the streamer's own run ended
+        but they kept watching THIS lobby's game),
+        OR the squads corridor is consistent (B's first read <= min(A's last + 1,
+        STITCH_MAX_RESUME_SQUADS)) AND no non-win game_end sits in the gap (soft veto:
+        an observed streamer-end with no spectate proof means the sides are two games).
     """
     if not b or len(mts) < 2:
         return mts
     rt, rv = b["rt"], b["rv"]
     vetoes = sorted(b.get("vetoes", []))
+    ends = sorted(b.get("ends", []))
     spect = b.get("spect", [])
     edge = timedelta(seconds=STITCH_EDGE_SECONDS)
 
@@ -681,9 +701,12 @@ def _squads_corridor_stitch(mts: list[Match], b: Optional[dict]) -> list[Match]:
                 if j < len(spect) and spect[j] <= nxt.start_time:
                     ok = True   # observed dead-spectate inside the lull = same game
                 else:
+                    k = bisect.bisect_right(ends, cur.end_time)
+                    end_in_gap = k < len(ends) and ends[k] <= nxt.start_time
                     last_a = _val_before(cur.start_time - edge, cur.end_time + edge)
                     first_b = _val_after(nxt.start_time - edge, nxt.end_time + edge)
-                    if (last_a is not None and first_b is not None
+                    if (not end_in_gap
+                            and last_a is not None and first_b is not None
                             and first_b <= min(last_a + 1, STITCH_MAX_RESUME_SQUADS)):
                         ok = True
         if ok:

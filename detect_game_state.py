@@ -182,17 +182,30 @@ def read_end_screen(frame_bgra, ocr_region):
     # Stage 1: bottom action bar -- present on summary AND spectate, absent in gameplay.
     botr = ocr_region(_crop(frame_bgra, _R_BOTBAR))
     if not (_RE_RETLOBBY.search(botr) or _RE_OPENMENU.search(botr)):
+        # Stage 3 (2026-08-10): the TRANSIENT mid-screen death banner ('YOUR SQUAD HAS BEEN
+        # ELIMINATED' + 'PLACED #N', ~5-8s over the still-running game view -- no bottom bar).
+        # Deemed too transient pre-2fps; at the 10s check cadence it now catches ~half of
+        # deaths the skippable SUMMARY misses entirely (fast requeuers). BOTH anchors are
+        # required: 'ELIMINAT' alone also appears in killfeed-style notifications (top-right,
+        # outside the band, but garbled overlays happen) -- the compound requirement plus the
+        # centre band makes gameplay false-positives implausible.
+        midb = ocr_region(_crop(frame_bgra, _R_MIDBAN))
+        if _RE_ELIM.search(midb) and _RE_PLACED.search(midb):
+            return "end", 2, ("[banner] " + midb.strip())[:200], extract_placement(midb)
         return None, 0, botr.strip()[:200], None
-    # Spectate is identifiable from the bottom bar alone (Report Player / Next Teammate) and the
-    # SUMMARY never has those -- check it first (cheaper, skips the tabs/ranked OCR).
-    if _RE_REPORTPLAYER.search(botr) or _RE_NEXTTEAMMATE.search(botr):
-        return "spectate", 0, botr.strip()[:200], None
-    # Stage 2: confirm the SUMMARY screen specifically.
+    # Stage 2: confirm the SUMMARY/RECAP screen BEFORE the spectate branch (order flipped
+    # 2026-08-10): the DEATH RECAP screen's bottom bar ALSO shows 'Report Player' (report your
+    # killer), so the old spectate-first order classified recaps as spectate and they never
+    # yielded a game_end -- one reason end rows were so sparse. A real spectate view lacks the
+    # recap tab bar (its top tabs are LIVE|SUMMARY only), so it can't reach 2 confirm anchors
+    # and still falls through to the spectate branch below (regression-suite verified).
     tabs = ocr_region(_crop(frame_bgra, _R_TABS))
     rank = ocr_region(_crop(frame_bgra, _R_RANKED))
     blob = " | ".join(t.strip() for t in (tabs, rank, botr) if t.strip())
     hits = sum(bool(rx.search(blob)) for rx in _CONFIRM_ANCHORS)
     if hits < 2:
+        if _RE_REPORTPLAYER.search(botr) or _RE_NEXTTEAMMATE.search(botr):
+            return "spectate", 0, botr.strip()[:200], None
         return None, hits, blob[:200], None
     placement = _extract_summary_placement(ocr_region(_crop(frame_bgra, _R_PLACE)))
     # A win shows the 'CHAMPIONS' banner on this same summary screen (validated live: 'CHAMPIONS' /
