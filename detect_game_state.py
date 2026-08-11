@@ -57,6 +57,27 @@ _RE_PLACED   = re.compile(r"plac[e3]d", re.I)
 _RE_PLACEMENT = re.compile(r"plac[e3]d?\s*#?\s*0*(\d{1,2})|#\s*0*(\d{1,2})\s*plac[e3]d?", re.I)
 
 # ---------------------------------------------------------------------------
+# VICTORY banner (2026-08-10; tuned on burst-frame exemplars of two REAL wins, Gdolphn/Matafe_
+# 2026-08-07). The winner's stream shows a huge red 'CHAMPION' strip bottom-center in first
+# person for ~5-10s at the winning kill, then the winner's podium, THEN the RP summary -- which
+# streamers skip in seconds, which is why summary-based win detection caught ~1 in 20 wins.
+# The caller MUST gate this to the endgame window (squads <= ENDGAME_BURST_SQUADS_THRESH): the
+# game-start 'champion squad' intro also says CHAMPION but can never coincide with <=3 squads.
+_R_VICTORY = (0.28, 0.83, 0.72, 0.99)
+
+
+def read_victory_banner(frame_bgra, ocr_region):
+    """Return (won, raw): won=True when the bottom-center CHAMPION victory strip is present.
+    Only meaningful during the endgame (caller gates on low squads-left)."""
+    if frame_bgra is None or frame_bgra.size == 0:
+        return False, ""
+    txt = ocr_region(_crop(frame_bgra, _R_VICTORY))
+    if _RE_CHAMPION.search(txt):
+        return True, txt.strip()[:200]
+    return False, ""
+
+
+# ---------------------------------------------------------------------------
 # LOBBY screen (2026-08-09; tuned on a live in-queue exemplar, Rokuro_uk). Streamers skip the
 # post-game RP summary in seconds (often requeueing straight FROM spectate), so game_end rows are
 # sparse -- but between games they SIT in the lobby through queue time, so the lobby is the

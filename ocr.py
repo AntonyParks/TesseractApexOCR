@@ -34,7 +34,7 @@ from database import PlayerDatabase
 from detect_killfeed import detect_for_stream, detect_killfeed_from_frame, detect_content_x_bounds, open_stream, _get_frame_dimensions
 from detect_ranked import is_ranked_game
 from detect_squads import read_squads_left
-from detect_game_state import read_game_state, read_end_screen
+from detect_game_state import read_game_state, read_end_screen, read_victory_banner
 import rank_gate
 from parsers import parse_killfeed_line
 
@@ -771,6 +771,9 @@ class ChannelWorker(threading.Thread):
         self._last_zone_drop: float = 0.0        # zone-health monitor cooldown (survives reconnects)
         self._last_ranked_recheck: float = 0.0   # mid-session ranked-badge recheck throttle
         self._ranked_recheck_fails: int = 0      # consecutive failed rechecks (success resets)
+        self._last_victory_check: float = 0.0    # CHAMPION banner check throttle (endgame window only)
+        self._won_this_game: bool = False        # latch: one victory game_end per game (cleared on
+                                                 # the next game's squads_reset / game_begin)
 
     def stop(self):
         self._stop.set()
@@ -1055,6 +1058,36 @@ class ChannelWorker(threading.Thread):
                     # begin/end path is skipped. Self-throttled to GAME_STATE_END_INTERVAL_SECONDS.
                     if GAME_STATE_TRACK_ENABLED and fh_cur >= GAME_STATE_MIN_FRAME_HEIGHT:
                         self._check_end_screen(frame_bgra, now)
+                        # CHAMPION victory banner (2026-08-10): the winner's screen shows a huge
+                        # red CHAMPION strip for ~5-10s at the winning kill -- BEFORE the RP
+                        # summary streamers skip in seconds. Only checked while the endgame
+                        # window is armed (a squads read <= ENDGAME_BURST_SQUADS_THRESH), which
+                        # also excludes the game-start 'champion squad' intro (20 squads alive).
+                        if (now < self._endgame_burst_until and not self._won_this_game
+                                and now - self._last_victory_check >= VICTORY_CHECK_INTERVAL_SECONDS):
+                            self._last_victory_check = now
+                            try:
+                                _won, _vraw = read_victory_banner(
+                                    frame_bgra,
+                                    lambda reg: ocr_with_easyocr(preprocess_for_easyocr(reg)[0]),
+                                )
+                            except Exception as _e:
+                                _won, _vraw = False, ""
+                                if os.environ.get("SQUADS_DEBUG"):
+                                    print(f"[SqDbg:{self.streamer}] victory check error: {_e}")
+                            if _won:
+                                self._won_this_game = True
+                                print(f"[GameState:{self.streamer}] CHAMPION victory banner -> "
+                                      f"WON GAME (placement 1)")
+                                try:
+                                    import db_log
+                                    db_log.insert_boundary(self.streamer,
+                                        time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+                                        "game_end", source="victory_banner", raw=_vraw,
+                                        placement=1)
+                                except Exception as _e:
+                                    if os.environ.get("SQUADS_DEBUG"):
+                                        print(f"[SqDbg:{self.streamer}] victory persist error: {_e}")
 
                     # Squads-left observed-placement tracking (bead hmz, log-only). Read the top-right
                     # 'N SQUADS LEFT' HUD ~every SQUADS_TRACK_INTERVAL_SECONDS and log transitions.
@@ -1088,7 +1121,11 @@ class ChannelWorker(threading.Thread):
                             # Endgame burst arm: a low squads read means the final fight is on. Open a
                             # capture window so the next frames catch the 2->1 wipe + Victory/placement
                             # screen (raw-exemplar collection to tune the win detector; see config).
-                            if SAVE_ENDGAME_BURST_FRAMES and sq <= ENDGAME_BURST_SQUADS_THRESH:
+                            # Arm the endgame window on any low read. The frame SAVER is gated
+                            # separately by SAVE_ENDGAME_BURST_FRAMES (temp collection toggle);
+                            # the window itself also gates the CHAMPION victory-banner check, so
+                            # it must arm regardless of the saver toggle.
+                            if sq <= ENDGAME_BURST_SQUADS_THRESH:
                                 self._endgame_burst_until = now + ENDGAME_BURST_SECONDS
                             # A readable squads HUD proves an ACTIVE match -> any begin span is over.
                             # Clear the begin latch + game-state candidate so the NEXT begin re-fires.
@@ -1181,6 +1218,7 @@ class ChannelWorker(threading.Thread):
                                     import db_log
                                     _bts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
                                     if new_match:
+                                        self._won_this_game = False   # next game -> victory latch resets
                                         db_log.insert_boundary(self.streamer, _bts, "squads_reset",
                                             squads_before=cur, squads_after=sq, players_left=pl, source="squads")
                                     elif cur is not None and sq < cur:
@@ -1548,6 +1586,7 @@ class ChannelWorker(threading.Thread):
             if self._gs_pending == "begin" and not self._in_begin:
                 self._in_begin = True   # latch: one game_begin per begin span
                 self._in_lobby = False  # entering the next game -> allow the NEXT lobby to re-fire
+                self._won_this_game = False  # next game -> victory latch resets
                 print(f"[GameState:{self.streamer}] begin screen -> new match boundary (conf={gconf})")
                 try:
                     import db_log

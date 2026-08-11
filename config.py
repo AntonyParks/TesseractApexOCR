@@ -548,6 +548,13 @@ SPECTATE_ZONE_Y1_EXTEND        = 0.15    # while dead-spectating, extend the kil
                                          # ~0.10-0.12; tight calibrated zones (232/298 cached have
                                          # y1 < 0.40) otherwise clip most spectated kills -- which
                                          # are REAL same-lobby kills that belong in the match.
+VICTORY_CHECK_INTERVAL_SECONDS = 2       # cadence of the CHAMPION victory-banner check while the
+                                         # endgame window is armed (squads <= ENDGAME_BURST_SQUADS_
+                                         # THRESH). The banner shows ~5-10s on the winner's screen
+                                         # at the winning kill -- BEFORE the skippable RP summary,
+                                         # which is why summary-based win detection caught ~1 in 20
+                                         # wins (5 CHAMPIONS rows in 6 days across ~25 pred streams).
+                                         # Cheap: one small OCR crop every 2s only during endgames.
 SPECTATE_HEARTBEAT_SECONDS     = 30      # while dead-spectating, persist a 'spectate' continuity row
                                          # to match_boundaries this often. Spectating = still INSIDE
                                          # the current game, but the squads state machine is gated
