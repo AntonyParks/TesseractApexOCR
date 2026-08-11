@@ -1270,13 +1270,25 @@ class ChannelWorker(threading.Thread):
                         # frame lacks the badge legitimately and must not count). Sustained
                         # absence -> unranked mode -> drop & rotate; cooldown stops rotation
                         # from re-picking the same streamer's Mixtape session.
-                        if (RANKED_STREAMS_ONLY
+                        if (RANKED_STREAMS_ONLY and not self._spectating
                                 and now - self._last_ranked_recheck >= RANKED_RECHECK_INTERVAL_SECONDS):
+                            # not self._spectating (2026-08-11): during dead-spectate the green
+                            # 'Queued with Party' matchmaking box renders EXACTLY over the badge
+                            # region while spectated kills keep frames kill-active -- 74 drops in
+                            # the first day were dominated by ranked pred grinders (Gdolphn x5,
+                            # Prodigyacess x6) hit mid-spectate, truncating their endgames.
                             self._last_ranked_recheck = now
-                            try:
-                                _rk_ok = is_ranked_game(frame_bgra, fw_cur, fh_cur)
-                            except Exception:
-                                _rk_ok = True   # a failed read is not evidence of a mode switch
+                            if now - self._last_squads_persist <= 180:
+                                # A recent committed squads read IS ranked-BR proof: only the BR
+                                # HUD has 'N SQUADS LEFT' (Mixtape/TDM shows team scores). Skip
+                                # the badge OCR entirely -- cheaper and immune to badge occlusion
+                                # (kill-leader banners, queue popups, webcam overlays).
+                                _rk_ok = True
+                            else:
+                                try:
+                                    _rk_ok = is_ranked_game(frame_bgra, fw_cur, fh_cur)
+                                except Exception:
+                                    _rk_ok = True   # a failed read is not evidence of a mode switch
                             if _rk_ok:
                                 self._ranked_recheck_fails = 0
                             else:
