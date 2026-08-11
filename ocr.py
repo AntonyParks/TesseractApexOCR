@@ -1278,17 +1278,17 @@ class ChannelWorker(threading.Thread):
                             # the first day were dominated by ranked pred grinders (Gdolphn x5,
                             # Prodigyacess x6) hit mid-spectate, truncating their endgames.
                             self._last_ranked_recheck = now
-                            if now - self._last_squads_persist <= 180:
-                                # A recent committed squads read IS ranked-BR proof: only the BR
-                                # HUD has 'N SQUADS LEFT' (Mixtape/TDM shows team scores). Skip
-                                # the badge OCR entirely -- cheaper and immune to badge occlusion
-                                # (kill-leader banners, queue popups, webcam overlays).
-                                _rk_ok = True
-                            else:
-                                try:
-                                    _rk_ok = is_ranked_game(frame_bgra, fw_cur, fh_cur)
-                                except Exception:
-                                    _rk_ok = True   # a failed read is not evidence of a mode switch
+                            # NOTE (user-corrected 2026-08-11): the squads HUD proves BR, NOT
+                            # ranked -- unranked pubs ALSO show 'N SQUADS LEFT'. A brief
+                            # squads-read auto-pass here would have made ranked->pubs switches
+                            # invisible forever. The badge is the only ranked discriminator;
+                            # the spectate skip above already removes the queue-box occlusion
+                            # that caused the day-1 false drops, and transient occlusions
+                            # (kill-leader banners) can't survive 3 fails spaced 90s apart.
+                            try:
+                                _rk_ok = is_ranked_game(frame_bgra, fw_cur, fh_cur)
+                            except Exception:
+                                _rk_ok = True   # a failed read is not evidence of a mode switch
                             if _rk_ok:
                                 self._ranked_recheck_fails = 0
                             else:
