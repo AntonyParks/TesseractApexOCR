@@ -609,9 +609,20 @@ BOUNDARY_FRAME_DIR = Path("boundary_frames")      # Root dir; streamer subdirs c
 # window to catch the 2->1 wipe, the Victory/Champion banner, and whether the counter is even readable
 # at the end. TEMPORARY collection toggle (like SAVE_BOUNDARY_FRAMES): disable + restart once enough
 # win screens are captured and the detector is tuned on them.
-SAVE_ENDGAME_BURST_FRAMES       = True             # Master toggle for the low-squads burst capture
-ENDGAME_BURST_SQUADS_THRESH     = 3                 # trigger the burst when a squads read is <= this
-ENDGAME_BURST_SECONDS           = 120              # capture window length after the triggering low read
+SAVE_ENDGAME_BURST_FRAMES       = False            # Master toggle for the low-squads burst capture.
+                                                   # OFF 2026-08-12: exemplar collection served its
+                                                   # purpose (5.5k frames; win detector built+validated
+                                                   # from them). The endgame WINDOW still arms (it gates
+                                                   # the CHAMPION victory check) -- this only stops disk.
+ENDGAME_BURST_SQUADS_THRESH     = 5                 # arm the endgame window when a squads read is <= this.
+                                                    # 3->5 (2026-08-12): endgame squads commits are flaky
+                                                    # (fights/overlays), and 2 of the 3 known wins had NO
+                                                    # <=3 read in the prior 150s -- the window never armed
+                                                    # and the CHAMPION check never ran. <=5 arms minutes
+                                                    # earlier; re-arms keep it alive to the final kill.
+ENDGAME_BURST_SECONDS           = 180              # window length after each triggering low read
+                                                   # (120->180: from 5 squads to the win can run minutes;
+                                                   # each new low read re-arms, this bridges read droughts).
 ENDGAME_BURST_INTERVAL_SECONDS  = 2.5              # per-frame cadence within the burst (catch transients)
 ENDGAME_BURST_DIR = Path("endgame_frames")         # Root dir; streamer subdirs created automatically
 
@@ -621,7 +632,7 @@ ENDGAME_BURST_DIR = Path("endgame_frames")         # Root dir; streamer subdirs 
 # misses it. Capturing at detection time guarantees a real recap frame per game_end -- needed to
 # validate/tune the MATCH PLACEMENT read region (often webcam-occluded on the right). TEMPORARY
 # collection toggle; disable once the placement region is validated across streamers.
-SAVE_END_SCREEN_FRAMES = True
+SAVE_END_SCREEN_FRAMES = False   # OFF 2026-08-12: recap exemplar collection served its purpose.
 END_SCREEN_FRAME_DIR = Path("endgame_frames/_recap")  # flat dir: <streamer>_<epoch>.jpg
 
 # ==================== EASYOCR ====================
