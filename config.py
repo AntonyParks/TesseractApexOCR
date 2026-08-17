@@ -530,6 +530,12 @@ GAME_STATE_END_MIN_READS       = 1       # confirmations before persisting a gam
                                          # (~20s at the 10s cadence) would miss fast-requeue wins -- the
                                          # exact case this work targets. Latch still needs 2 ABSENT reads
                                          # to clear, so a single dropped read can't cause a re-emit.
+WORKER_MAX_UPTIME_SECONDS         = 86400  # daily self-restart. The worker process degrades with
+                                           # uptime: after 4 days it held 171 threads (rotation churn
+                                           # leaves lingering dead-worker threads) and frame
+                                           # throughput had HALVED hour-for-hour. Clean exit ->
+                                           # supervisor respawns in 10s -> startup reaper collects
+                                           # the orphaned rebuilder. Bounds any slow leak.
 RANKED_RECHECK_INTERVAL_SECONDS   = 90   # mid-session ranked-badge recheck cadence. The startup gate
                                          # never re-ran, so a streamer switching to Mixtape/TDM kept
                                          # feeding respawn kills into the BR survival ELO (measured

@@ -1896,12 +1896,26 @@ def main():
     top_n = top_n_resolved  # None only when --channel is used explicitly
     _last_refresh = time.time()  # track last periodic top-stream refresh
     _last_liveness_check = time.time()  # track last periodic liveness sweep
+    _process_started = time.time()      # daily self-restart clock (see WORKER_MAX_UPTIME_SECONDS)
 
     print(f"\nWatching {len(workers)} channel(s). Press Ctrl+C to stop.\n")
 
     try:
         while True:
             time.sleep(5)
+
+            # --- Daily self-restart (2026-08-16): the worker process degrades with uptime --
+            # after 4 days it had accumulated 171 threads (rotation churn leaves lingering
+            # dead-worker threads) and frame throughput had HALVED hour-for-hour vs day 1
+            # (108 vs 283 events/hr; frame stats 1-35/interval vs 100+). A clean exit is free:
+            # the supervisor respawns us in 10s and the startup reaper collects the rebuilder
+            # child, so a daily recycle bounds any slow leak. Graceful path (not os._exit) so
+            # the finally block terminates children/rebuilder cleanly.
+            if time.time() - _process_started >= WORKER_MAX_UPTIME_SECONDS:
+                print(f"[main] uptime {int((time.time()-_process_started)/3600)}h >= "
+                      f"{WORKER_MAX_UPTIME_SECONDS//3600}h — daily self-restart (supervisor "
+                      f"respawns in 10s; reaper collects the rebuilder).")
+                break
 
             # --- Periodic top-stream refresh (--top mode only) ---
             if top_n and (time.time() - _last_refresh) >= STREAM_REFRESH_INTERVAL:
