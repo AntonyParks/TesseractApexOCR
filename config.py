@@ -514,7 +514,7 @@ SQUADS_MIN_FRAME_HEIGHT       = 900      # skip squads reads below this vertical
 GAME_STATE_TRACK_ENABLED       = True
 GAME_STATE_BEGIN_MIN_READS     = 2       # consecutive confirmations before committing a begin boundary
                                          # (real begin screens persist minutes; kills a 1-frame blip)
-GAME_STATE_TRACK_INTERVAL_SECONDS = 30   # own cadence for the begin-screen OCR (independent of the 8s
+GAME_STATE_TRACK_INTERVAL_SECONDS = 45   # own cadence for the begin/lobby screen OCR (independent of the 8s
                                          # squads cadence): the screen persists minutes, so 30s still
                                          # confirms in ~60s at MIN_READS=2 while ~4x cheaper in a lobby
                                          # span (a select screen can last 20 min = ~600 reads at 8s).
@@ -554,7 +554,7 @@ SPECTATE_ZONE_Y1_EXTEND        = 0.15    # while dead-spectating, extend the kil
                                          # ~0.10-0.12; tight calibrated zones (232/298 cached have
                                          # y1 < 0.40) otherwise clip most spectated kills -- which
                                          # are REAL same-lobby kills that belong in the match.
-VICTORY_CHECK_INTERVAL_SECONDS = 2       # cadence of the CHAMPION victory-banner check while the
+VICTORY_CHECK_INTERVAL_SECONDS = 4       # cadence of the CHAMPION victory-banner check while the
                                          # endgame window is armed (squads <= ENDGAME_BURST_SQUADS_
                                          # THRESH). The banner shows ~5-10s on the winner's screen
                                          # at the winning kill -- BEFORE the skippable RP summary,
