@@ -35,7 +35,12 @@ LEGACY_CONF = 0.5       # assigned to rows without a confidence column
 # trimmed DB: flags 20/1618 matches (1.2%), every one a known-implausible record (60 kills/9min,
 # 65/12min, the Zuni observer stream) and none resembling a legitimate ranked game. Healthy
 # benchmarks clear it comfortably (44-kill won game = 2.4/min; 59-kill full merge = ~3/min).
-MATCH_RATE_CAP_KILLS_PER_MIN = 4.5
+MATCH_RATE_CAP_KILLS_PER_MIN = 5.5  # raised 4.5->5.5 (user challenge, 2026-08-21):
+                                    # kills are FRONT-LOADED -- a contested hot drop can
+                                    # legitimately spike past 4.5/min for a few minutes, and
+                                    # a fragment covering exactly that window would average
+                                    # it. 5.5+ sustained over 15+ kills stays beyond real
+                                    # pacing (healthy captures run 2.4-3.0/min).
 MATCH_RATE_CAP_MIN_KILLS     = 15   # rate is only meaningful with enough kills; short endgame
                                     # collapse fragments (10 kills in 2min) stay exempt
 
@@ -90,7 +95,10 @@ MERGE_MAX_UNION_PLAYERS = 62   # reject a pair-merge whose union exceeds a physi
                                # inflation or a glued fragment chain compounding (the observed
                                # failure: 3 fragments chaining into one 86-"player" record).
                                # Keeping the two separate views is the safe failure.
-MERGE_MAX_UNION_KILLS = 70     # one BR game tops out ~57-70 elims even with resurrections; and
+MERGE_MAX_UNION_KILLS = 90     # junk backstop only (70->90 per user: heavy respawn cycling
+                               # can push real games past 70 death events; the SPAN cap is
+                               # the real chained-games guard -- ring timeline hard-limits
+                               # one game, so game+queue+game cannot fit in 25min); and
 MERGE_MAX_UNION_SPAN_SECONDS = 1500  # one game runs <= ~25min. Transitive merges could chain a
                                # lobby's CONSECUTIVE games into one record (observed 2026-08-21:
                                # a 93-kill/34-min merged monster) -- the players cap alone missed
