@@ -27,6 +27,18 @@ MIN_KILLS = 3           # discard matches shorter than this
 CONF_FLOOR = 0.5        # minimum victim_conf to participate in ELO
 LEGACY_CONF = 0.5       # assigned to rows without a confidence column
 
+# Physical kill-rate cap (2026-08-21). A ranked BR lobby produces ~57-70 eliminations over a
+# ~15-20 min game, so ONE viewpoint (or even a merged lobby view) cannot sustain >= 4.5 kills/min
+# for a 15+ kill stretch. Matches that do are not ranked BR: Mixtape/pubs leaking past the badge
+# gate (saturated stream overlays can false-positive the hue check), tournament/observer views
+# (all-lobby feed), or replay/junk spam (observed: 24 "kills" in 54s). Measured on the full
+# trimmed DB: flags 20/1618 matches (1.2%), every one a known-implausible record (60 kills/9min,
+# 65/12min, the Zuni observer stream) and none resembling a legitimate ranked game. Healthy
+# benchmarks clear it comfortably (44-kill won game = 2.4/min; 59-kill full merge = ~3/min).
+MATCH_RATE_CAP_KILLS_PER_MIN = 4.5
+MATCH_RATE_CAP_MIN_KILLS     = 15   # rate is only meaningful with enough kills; short endgame
+                                    # collapse fragments (10 kills in 2min) stay exempt
+
 # Observed match-boundary segmentation (bead 0ef, C5). ocr.py persists OCR'd game-state signals to
 # killfeed.db match_boundaries; here they OVERRIDE the blunt time-gap: cut at a game_begin (the
 # pre-drop screen, validated to precede the new match's first kill), and SUPPRESS a gap cut when the
@@ -78,6 +90,13 @@ MERGE_MAX_UNION_PLAYERS = 62   # reject a pair-merge whose union exceeds a physi
                                # inflation or a glued fragment chain compounding (the observed
                                # failure: 3 fragments chaining into one 86-"player" record).
                                # Keeping the two separate views is the safe failure.
+MERGE_MAX_UNION_KILLS = 70     # one BR game tops out ~57-70 elims even with resurrections; and
+MERGE_MAX_UNION_SPAN_SECONDS = 1500  # one game runs <= ~25min. Transitive merges could chain a
+                               # lobby's CONSECUTIVE games into one record (observed 2026-08-21:
+                               # a 93-kill/34-min merged monster) -- the players cap alone missed
+                               # it because respawn re-kills and dedup misses inflate kills faster
+                               # than distinct names. Same bounds the per-streamer splitter and
+                               # stitcher already enforce.
 MERGE_WINDOW_SLOP = 360        # extra seconds of window overlap tolerance (must exceed
                                # MERGE_MAX_SKEW_SECONDS or skewed co-lobby pairs never meet)
 
@@ -808,6 +827,19 @@ def _build_matches(
 
     matches = merge_cross_streamer_matches(matches)
     matches = [m for m in matches if m.kill_count >= min_kills]
+    # Physical kill-rate cap: see MATCH_RATE_CAP_KILLS_PER_MIN. Applied post-merge so a merged
+    # lobby view is judged as one record (the lobby's physical ceiling binds it all the same).
+    kept = []
+    for mt in matches:
+        dur_min = max((mt.end_time - mt.start_time).total_seconds() / 60.0, 0.5)
+        rate = mt.kill_count / dur_min
+        if mt.kill_count >= MATCH_RATE_CAP_MIN_KILLS and rate >= MATCH_RATE_CAP_KILLS_PER_MIN:
+            print(f"  [rate-cap] dropping {mt.match_id}: {mt.kill_count} kills in "
+                  f"{dur_min:.1f}min ({rate:.1f}/min) -- not physically a ranked BR view "
+                  f"(Mixtape/pubs/observer/junk).")
+            continue
+        kept.append(mt)
+    matches = kept
     matches.sort(key=lambda m: m.start_time)
     return matches
 
@@ -975,9 +1007,13 @@ def merge_cross_streamer_matches(matches: list[Match]) -> list[Match]:
                     continue
                 kill_pairs = _shared_event_pairs(primary.kills, secondary.kills)
                 merged = _merge_pair(primary, secondary, all_pairs, kill_pairs)
-                if merged.players_observed > MERGE_MAX_UNION_PLAYERS:
-                    # Impossible union -> refuse to chain further; both views stay on the board
-                    # (the same conservative outcome as never having merged this pair).
+                if (merged.players_observed > MERGE_MAX_UNION_PLAYERS
+                        or merged.kill_count > MERGE_MAX_UNION_KILLS
+                        or (merged.end_time - merged.start_time).total_seconds()
+                            > MERGE_MAX_UNION_SPAN_SECONDS):
+                    # Impossible union (players, kills, or span beyond one physical game) ->
+                    # refuse to chain further; both views stay on the board (the same
+                    # conservative outcome as never having merged this pair).
                     continue
                 print(f"  [merge] {secondary.match_id} ({secondary.kill_count} kills) merged into "
                       f"{merged.match_id} -> {merged.kill_count} kills, "
