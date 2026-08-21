@@ -429,7 +429,8 @@ def detect_matches_from_db(
     )
     rows = conn.execute(
         f"""
-        SELECT id, streamer, timestamp, attacker, victim, attacker_conf, victim_conf, crop_filename
+        SELECT id, streamer, timestamp, attacker, victim, attacker_conf, victim_conf, crop_filename,
+               event_type
         FROM events
         WHERE ((event_type = 'Kill' AND victim IS NOT NULL AND TRIM(victim) != '')
                OR ({_bo_clause}))
@@ -437,6 +438,35 @@ def detect_matches_from_db(
         ORDER BY timestamp ASC
         """
     ).fetchall()
+
+    # Cross-TYPE duplicate collapse (2026-08-21): a 'Kill' line (skull icon) and a 'BleedOut'
+    # line (literal [Bleed Out] text) for the SAME victim within seconds are one death -- a
+    # bleed-out and a finish are mutually exclusive ends of one knock. Text-canonical dedup in
+    # db_log can never merge them (different canonical texts) and the cadence sticky-chain only
+    # suppresses long junk runs, so dense-fight captures double-counted deaths (observed: ~11
+    # Kill+BleedOut same-victim pairs inside one 60-row match). Collapse window is SHORT (45s)
+    # so legitimate revive->re-kill repeats minutes later (killfeed-mechanics rule: never pair-
+    # dedup over a long window) are untouched; same-type repeats are untouched entirely.
+    _CROSSTYPE_DEDUP_SECONDS = 45
+    _last_death: dict = {}   # (streamer, victim_lower) -> (parsed_ts, event_type)
+    _deduped = []
+    _dropped_dups = 0
+    for row in rows:
+        ts = _parse_ts(row[2])
+        vic = (row[4] or "").strip().lower()
+        etype = row[8]
+        key = (row[1], vic)
+        prev = _last_death.get(key)
+        if (prev is not None and ts is not None and prev[0] is not None
+                and prev[1] != etype
+                and (ts - prev[0]).total_seconds() <= _CROSSTYPE_DEDUP_SECONDS):
+            _dropped_dups += 1
+            continue   # same victim, other line type, within seconds -> same death
+        _last_death[key] = (ts, etype)
+        _deduped.append(row)
+    if _dropped_dups:
+        print(f"  [dedup] collapsed {_dropped_dups} cross-type Kill/BleedOut duplicate death(s)")
+    rows = _deduped
 
     # Corroborating events for cross-streamer lobby fingerprinting only (never ELO):
     # knocks and unverified kills render identically on every stream watching the lobby,
@@ -455,7 +485,7 @@ def detect_matches_from_db(
     conn.close()
 
     by_streamer: dict[str, list[tuple[datetime, dict]]] = {}
-    for (event_id, streamer, ts_str, attacker, victim, a_conf, v_conf, crop_filename) in rows:
+    for (event_id, streamer, ts_str, attacker, victim, a_conf, v_conf, crop_filename, _etype) in rows:
         ts = _parse_ts(ts_str)
         if not ts:
             continue
@@ -835,19 +865,19 @@ def _build_matches(
 
     matches = merge_cross_streamer_matches(matches)
     matches = [m for m in matches if m.kill_count >= min_kills]
-    # Physical kill-rate cap: see MATCH_RATE_CAP_KILLS_PER_MIN. Applied post-merge so a merged
-    # lobby view is judged as one record (the lobby's physical ceiling binds it all the same).
-    kept = []
+    # Kill-rate OBSERVABILITY (2026-08-21, demoted from a drop-filter per user correction):
+    # Apex fights run in PARALLEL -- multiple squads resolve simultaneously across POIs, so the
+    # global killfeed can legitimately show 5 squads dying inside a minute at a contested drop.
+    # There is no defensible kills/min bound for short windows; the grounded invariants are the
+    # lobby-size and ring-timeline caps enforced elsewhere (players<=62, span<=25min, kills<=90).
+    # High-rate matches are only LOGGED here so genuinely-odd footage (sped-up VODs, observer
+    # co-streams) stays visible for manual review; nothing is dropped on rate.
     for mt in matches:
         dur_min = max((mt.end_time - mt.start_time).total_seconds() / 60.0, 0.5)
         rate = mt.kill_count / dur_min
         if mt.kill_count >= MATCH_RATE_CAP_MIN_KILLS and rate >= MATCH_RATE_CAP_KILLS_PER_MIN:
-            print(f"  [rate-cap] dropping {mt.match_id}: {mt.kill_count} kills in "
-                  f"{dur_min:.1f}min ({rate:.1f}/min) -- not physically a ranked BR view "
-                  f"(Mixtape/pubs/observer/junk).")
-            continue
-        kept.append(mt)
-    matches = kept
+            print(f"  [rate-watch] {mt.match_id}: {mt.kill_count} kills in {dur_min:.1f}min "
+                  f"({rate:.1f}/min) -- unusually hot; kept (parallel fights make this possible).")
     matches.sort(key=lambda m: m.start_time)
     return matches
 
