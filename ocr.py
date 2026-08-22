@@ -1593,7 +1593,13 @@ class ChannelWorker(threading.Thread):
         else:
             self._gs_pending = ""
             self._gs_pending_n = 0
-        if self._gs_pending_n >= GAME_STATE_BEGIN_MIN_READS:
+        # Lobby commits on ONE read (review 2026-08-21): fast-requeue lobby sits (~45-70s) are
+        # shorter than a 2-read confirm at this cadence, and a missed lobby row loses both the
+        # cut and the anti-stitch veto. The multi-anchor detector + _in_lobby latch carry the
+        # precision (same precedent as GAME_STATE_END_MIN_READS=1). Begin keeps 2 reads.
+        _need_reads = (GAME_STATE_LOBBY_MIN_READS if self._gs_pending == "lobby"
+                       else GAME_STATE_BEGIN_MIN_READS)
+        if self._gs_pending_n >= _need_reads:
             _gts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self._gs_pending_ts or now))
             if self._gs_pending == "begin" and not self._in_begin:
                 self._in_begin = True   # latch: one game_begin per begin span
@@ -1910,12 +1916,24 @@ def main():
             # (108 vs 283 events/hr; frame stats 1-35/interval vs 100+). A clean exit is free:
             # the supervisor respawns us in 10s and the startup reaper collects the rebuilder
             # child, so a daily recycle bounds any slow leak. Graceful path (not os._exit) so
-            # the finally block terminates children/rebuilder cleanly.
-            if time.time() - _process_started >= WORKER_MAX_UPTIME_SECONDS:
-                print(f"[main] uptime {int((time.time()-_process_started)/3600)}h >= "
-                      f"{WORKER_MAX_UPTIME_SECONDS//3600}h — daily self-restart (supervisor "
-                      f"respawns in 10s; reaper collects the rebuilder).")
-                break
+            # the finally block terminates children/rebuilder cleanly. DEFERRAL (review
+            # 2026-08-21): don't black out all streams while any worker's endgame window is
+            # armed (<=5 squads -- a CHAMPION banner airing during the ~2min respawn blackout
+            # is a missed win); defer up to WORKER_RESTART_DEFER_MAX_SECONDS, then go anyway.
+            _uptime = time.time() - _process_started
+            if _uptime >= WORKER_MAX_UPTIME_SECONDS:
+                _endgame_armed = any(
+                    w.is_alive() and getattr(w, "_endgame_burst_until", 0.0) > time.time()
+                    for w in workers
+                )
+                if (not _endgame_armed
+                        or _uptime >= WORKER_MAX_UPTIME_SECONDS + WORKER_RESTART_DEFER_MAX_SECONDS):
+                    print(f"[main] uptime {int(_uptime/3600)}h >= "
+                          f"{WORKER_MAX_UPTIME_SECONDS//3600}h — daily self-restart (supervisor "
+                          f"respawns in 10s; reaper collects the rebuilder).")
+                    break
+                print(f"[main] daily self-restart due, but an endgame window is armed — "
+                      f"deferring (max {WORKER_RESTART_DEFER_MAX_SECONDS//60}min).")
 
             # --- Periodic top-stream refresh (--top mode only) ---
             if top_n and (time.time() - _last_refresh) >= STREAM_REFRESH_INTERVAL:
@@ -2000,23 +2018,27 @@ def main():
                     new_w.start()
     except KeyboardInterrupt:
         print("\nStopping all workers...")
+    finally:
+        # Runs on the daily-restart break, Ctrl+C, AND unexpected exceptions (which still
+        # propagate afterwards). Without the finally, a crash orphaned the rebuilder child
+        # and workers kept writing to killfeed.db until the startup reaper collected them
+        # (review 2026-08-21: this block was plain fall-through, skipped on any exception).
+        if elo_rebuilder is not None and elo_rebuilder.poll() is None:
+            print("Stopping elo auto-rebuild...")
+            elo_rebuilder.terminate()
+            try:
+                elo_rebuilder.wait(timeout=10)
+            except Exception:
+                elo_rebuilder.kill()
 
-    if elo_rebuilder is not None and elo_rebuilder.poll() is None:
-        print("Stopping elo auto-rebuild...")
-        elo_rebuilder.terminate()
-        try:
-            elo_rebuilder.wait(timeout=10)
-        except Exception:
-            elo_rebuilder.kill()
+        for w in workers:
+            w.stop()
+        for w in workers:
+            w.join(timeout=10)
 
-    for w in workers:
-        w.stop()
-    for w in workers:
-        w.join(timeout=10)
-
-    db.save_player_database()
-    db.save_legend_typo_database()
-    print("Done.")
+        db.save_player_database()
+        db.save_legend_typo_database()
+        print("Done.")
 
 
 if __name__ == "__main__":

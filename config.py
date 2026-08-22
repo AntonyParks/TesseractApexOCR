@@ -514,14 +514,25 @@ SQUADS_MIN_FRAME_HEIGHT       = 900      # skip squads reads below this vertical
 GAME_STATE_TRACK_ENABLED       = True
 GAME_STATE_BEGIN_MIN_READS     = 2       # consecutive confirmations before committing a begin boundary
                                          # (real begin screens persist minutes; kills a 1-frame blip)
-GAME_STATE_TRACK_INTERVAL_SECONDS = 45   # own cadence for the begin/lobby screen OCR (independent of the 8s
-                                         # squads cadence): the screen persists minutes, so 30s still
-                                         # confirms in ~60s at MIN_READS=2 while ~4x cheaper in a lobby
-                                         # span (a select screen can last 20 min = ~600 reads at 8s).
+GAME_STATE_LOBBY_MIN_READS     = 1       # lobby commits on ONE read (review 2026-08-21): at the 45s
+                                         # cadence a 45-70s fast-requeue lobby sit usually fails a
+                                         # 2-read confirm (an unknown read resets the counter, so the
+                                         # first read must land in the visit's first ~15s), silently
+                                         # losing the lobby cut AND the anti-stitch veto -- letting
+                                         # consecutive games glue back together. Same precedent as
+                                         # GAME_STATE_END_MIN_READS=1: the lobby detector needs >=2
+                                         # anchors incl. a strong one (CHALLENGES/LOCKER/STORE),
+                                         # ~never OCR'd mid-game, and the _in_lobby latch dedups.
+GAME_STATE_TRACK_INTERVAL_SECONDS = 45   # own cadence for the begin/lobby screen OCR (independent of
+                                         # the 8s squads cadence). Begin screens persist minutes, so
+                                         # 45s confirms in ~90s worst-case at BEGIN_MIN_READS=2 while
+                                         # staying cheap over a long select screen (20 min would be
+                                         # ~600 reads at the 8s squads cadence). Short LOBBY visits
+                                         # are covered by GAME_STATE_LOBBY_MIN_READS=1 above.
 GAME_STATE_END_INTERVAL_SECONDS = 10     # cadence for the post-match SUMMARY end-screen OCR. Runs
                                          # INDEPENDENTLY of the squads gate (the end screen appears while
                                          # the streamer may still be spectating, squads readable) so it
-                                         # needs its own throttle. Tighter than the begin cadence (30s):
+                                         # needs its own throttle. Tighter than the begin cadence:
                                          # a fast requeue can leave the summary up only a few seconds.
 GAME_STATE_END_MIN_READS       = 1       # confirmations before persisting a game_end. 1 is safe here:
                                          # the two-stage read (bottom-bar gate + >=2 of 6 anchors) is a
@@ -536,6 +547,11 @@ WORKER_MAX_UPTIME_SECONDS         = 86400  # daily self-restart. The worker proc
                                            # throughput had HALVED hour-for-hour. Clean exit ->
                                            # supervisor respawns in 10s -> startup reaper collects
                                            # the orphaned rebuilder. Bounds any slow leak.
+WORKER_RESTART_DEFER_MAX_SECONDS  = 1800   # the daily restart DEFERS while any worker's endgame
+                                           # window is armed (<=5 squads left: a CHAMPION banner
+                                           # could air during the ~2min respawn blackout and the
+                                           # win would be missed) -- but never beyond this extra
+                                           # allowance, so the recycle always happens.
 RANKED_RECHECK_INTERVAL_SECONDS   = 90   # mid-session ranked-badge recheck cadence. The startup gate
                                          # never re-ran, so a streamer switching to Mixtape/TDM kept
                                          # feeding respawn kills into the BR survival ELO (measured
@@ -554,13 +570,16 @@ SPECTATE_ZONE_Y1_EXTEND        = 0.15    # while dead-spectating, extend the kil
                                          # ~0.10-0.12; tight calibrated zones (232/298 cached have
                                          # y1 < 0.40) otherwise clip most spectated kills -- which
                                          # are REAL same-lobby kills that belong in the match.
-VICTORY_CHECK_INTERVAL_SECONDS = 4       # cadence of the CHAMPION victory-banner check while the
+VICTORY_CHECK_INTERVAL_SECONDS = 2       # cadence of the CHAMPION victory-banner check while the
                                          # endgame window is armed (squads <= ENDGAME_BURST_SQUADS_
                                          # THRESH). The banner shows ~5-10s on the winner's screen
                                          # at the winning kill -- BEFORE the skippable RP summary,
                                          # which is why summary-based win detection caught ~1 in 20
                                          # wins (5 CHAMPIONS rows in 6 days across ~25 pred streams).
-                                         # Cheap: one small OCR crop every 2s only during endgames.
+                                         # Single-read latch with no retry, so 2s guarantees >=2
+                                         # attempts on the shortest banner (the 4s throughput trim
+                                         # left worst-case ONE -- reverted, review 2026-08-21).
+                                         # Endgame-gated, so the OCR cost stays bounded.
 SPECTATE_HEARTBEAT_SECONDS     = 30      # while dead-spectating, persist a 'spectate' continuity row
                                          # to match_boundaries this often. Spectating = still INSIDE
                                          # the current game, but the squads state machine is gated
