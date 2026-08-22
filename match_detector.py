@@ -9,7 +9,7 @@ import bisect
 import csv
 import os
 import sqlite3
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -27,22 +27,17 @@ MIN_KILLS = 3           # discard matches shorter than this
 CONF_FLOOR = 0.5        # minimum victim_conf to participate in ELO
 LEGACY_CONF = 0.5       # assigned to rows without a confidence column
 
-# Physical kill-rate cap (2026-08-21). A ranked BR lobby produces ~57-70 eliminations over a
-# ~15-20 min game, so ONE viewpoint (or even a merged lobby view) cannot sustain >= 4.5 kills/min
-# for a 15+ kill stretch. Matches that do are not ranked BR: Mixtape/pubs leaking past the badge
-# gate (saturated stream overlays can false-positive the hue check), tournament/observer views
-# (all-lobby feed), or replay/junk spam (observed: 24 "kills" in 54s). Measured on the full
-# trimmed DB: flags 20/1618 matches (1.2%), every one a known-implausible record (60 kills/9min,
-# 65/12min, the Zuni observer stream) and none resembling a legitimate ranked game. Healthy
-# benchmarks clear it comfortably (44-kill won game = 2.4/min; 59-kill full merge = ~3/min).
-MATCH_RATE_CAP_KILLS_PER_MIN = 5.5  # raised 4.5->5.5 (user challenge, 2026-08-21):
-                                    # kills are FRONT-LOADED -- a contested hot drop can
-                                    # legitimately spike past 4.5/min for a few minutes, and
-                                    # a fragment covering exactly that window would average
-                                    # it. 5.5+ sustained over 15+ kills stays beyond real
-                                    # pacing (healthy captures run 2.4-3.0/min).
-MATCH_RATE_CAP_MIN_KILLS     = 15   # rate is only meaningful with enough kills; short endgame
-                                    # collapse fragments (10 kills in 2min) stay exempt
+# Kill-rate WATCH thresholds -- observability ONLY, nothing is dropped on rate. History: born
+# 2026-08-21 as a drop cap ("one viewpoint cannot sustain >=4.5 kills/min"), demoted the SAME
+# day on user correction: Apex fights resolve in PARALLEL across POIs, so the killfeed can
+# legitimately show five squads dying inside a minute at a contested drop -- no short-window
+# kills/min bound is defensible. These thresholds only choose which matches get a [rate-watch]
+# log line in _build_matches, keeping odd footage (sped-up VODs, observer co-streams, Mixtape
+# leaking past the badge gate) visible for manual review. See the log site for the coverage
+# gap this deliberately leaves open.
+MATCH_RATE_WATCH_KILLS_PER_MIN = 5.5
+MATCH_RATE_WATCH_MIN_KILLS     = 15  # rate is only meaningful over enough kills; short endgame
+                                     # collapse fragments (10 kills in 2min) stay exempt
 
 # Observed match-boundary segmentation (bead 0ef, C5). ocr.py persists OCR'd game-state signals to
 # killfeed.db match_boundaries; here they OVERRIDE the blunt time-gap: cut at a game_begin (the
@@ -103,8 +98,9 @@ MERGE_MAX_UNION_SPAN_SECONDS = 1500  # one game runs <= ~25min. Transitive merge
                                # lobby's CONSECUTIVE games into one record (observed 2026-08-21:
                                # a 93-kill/34-min merged monster) -- the players cap alone missed
                                # it because respawn re-kills and dedup misses inflate kills faster
-                               # than distinct names. Same bounds the per-streamer splitter and
-                               # stitcher already enforce.
+                               # than distinct names. The per-streamer splitter and stitcher
+                               # enforce the same PLAYERS and SPAN bounds (62 / 1500s); the
+                               # kills<=90 backstop exists ONLY here on merges.
 MERGE_WINDOW_SLOP = 360        # extra seconds of window overlap tolerance (must exceed
                                # MERGE_MAX_SKEW_SECONDS or skewed co-lobby pairs never meet)
 
@@ -162,6 +158,27 @@ def _parse_ts(ts_str: str) -> Optional[datetime]:
 
 def _make_match_id(streamer: str, start_time: datetime) -> str:
     return f"{streamer}_{int(start_time.timestamp())}"
+
+
+def _same_garbled_victim(v1: str, v2: str) -> bool:
+    """Are two victim strings plausibly the SAME name garbled by two independent OCR reads?
+
+    Used by the cross-type Kill/BleedOut collapse. The similarity bar reuses
+    MERGE_DUP_NAME_SIM -- the established "same killfeed line garbled differently" threshold.
+    Digit guard: anonymized names are <legend><4 digits>, and two DIFFERENT anon players of
+    one legend (octane1728 vs octane5812) clear the name bar on the shared legend prefix
+    alone -- but a garble mangles at most a digit or two, so the digit runs of a true pair
+    still broadly agree (measured: 57436/5743 = 0.89, 8289/8189 = 0.75, 1728/5812 = 0.50).
+    """
+    if v1 == v2:
+        return True
+    if SequenceMatcher(None, v1, v2).ratio() < MERGE_DUP_NAME_SIM:
+        return False
+    d1 = "".join(ch for ch in v1 if ch.isdigit())
+    d2 = "".join(ch for ch in v2 if ch.isdigit())
+    if d1 and d2 and SequenceMatcher(None, d1, d2).ratio() < 0.6:
+        return False
+    return True
 
 
 def _resolve_survival_order(kills: list[KillEvent]) -> dict[str, int]:
@@ -447,26 +464,44 @@ def detect_matches_from_db(
     # Kill+BleedOut same-victim pairs inside one 60-row match). Collapse window is SHORT (45s)
     # so legitimate revive->re-kill repeats minutes later (killfeed-mechanics rule: never pair-
     # dedup over a long window) are untouched; same-type repeats are untouched entirely.
+    # Review 2026-08-21: the victim comparison is FUZZY (_same_garbled_victim) -- the two lines
+    # are independent OCR reads and an exact key missed ~24% of true pairs (169 escapes vs 529
+    # catches measured on the live DB). And when the copies differ in richness, the ATTACKER
+    # survives: a victim-only BleedOut arriving first must not eat the attacker-bearing Kill's
+    # credit (measured 4/529 collapses), so the attacker is grafted onto the kept row.
     _CROSSTYPE_DEDUP_SECONDS = 45
-    _last_death: dict = {}   # (streamer, victim_lower) -> (parsed_ts, event_type)
-    _deduped = []
+    kill_rows: list[tuple[datetime, tuple]] = []  # (parsed_ts, row) -- parsed ONCE, reused below
+    _recent: dict[str, list] = {}  # streamer -> [(ts, etype, victim_lower, kill_rows idx), ...]
     _dropped_dups = 0
+    _grafted = 0
     for row in rows:
         ts = _parse_ts(row[2])
+        if ts is None:
+            continue  # timestamps are written by time.strftime (never OCR'd); drop defensively
         vic = (row[4] or "").strip().lower()
         etype = row[8]
-        key = (row[1], vic)
-        prev = _last_death.get(key)
-        if (prev is not None and ts is not None and prev[0] is not None
-                and prev[1] != etype
-                and (ts - prev[0]).total_seconds() <= _CROSSTYPE_DEDUP_SECONDS):
+        recent = _recent.setdefault(row[1], [])
+        while recent and (ts - recent[0][0]).total_seconds() > _CROSSTYPE_DEDUP_SECONDS:
+            recent.pop(0)
+        kept_idx = next((idx for r_ts, r_etype, r_vic, idx in recent
+                         if r_etype != etype and _same_garbled_victim(r_vic, vic)), None)
+        if kept_idx is not None:
+            # Same victim, other line type, within seconds -> same death. The FIRST-seen row
+            # stays, and stays the window anchor (a dropped echo must not bridge two real
+            # deaths); but if only the dropped copy carried the attacker, graft it on so the
+            # kill credit survives.
             _dropped_dups += 1
-            continue   # same victim, other line type, within seconds -> same death
-        _last_death[key] = (ts, etype)
-        _deduped.append(row)
+            kept_ts, kept = kill_rows[kept_idx]
+            if (row[3] or "").strip() and not (kept[3] or "").strip():
+                kill_rows[kept_idx] = (kept_ts,
+                                       kept[:3] + (row[3],) + kept[4:5] + (row[5],) + kept[6:])
+                _grafted += 1
+            continue
+        recent.append((ts, etype, vic, len(kill_rows)))
+        kill_rows.append((ts, row))
     if _dropped_dups:
-        print(f"  [dedup] collapsed {_dropped_dups} cross-type Kill/BleedOut duplicate death(s)")
-    rows = _deduped
+        _g = f" ({_grafted} attacker(s) grafted onto the kept copy)" if _grafted else ""
+        print(f"  [dedup] collapsed {_dropped_dups} cross-type Kill/BleedOut duplicate death(s){_g}")
 
     # Corroborating events for cross-streamer lobby fingerprinting only (never ELO):
     # knocks and unverified kills render identically on every stream watching the lobby,
@@ -485,10 +520,8 @@ def detect_matches_from_db(
     conn.close()
 
     by_streamer: dict[str, list[tuple[datetime, dict]]] = {}
-    for (event_id, streamer, ts_str, attacker, victim, a_conf, v_conf, crop_filename, _etype) in rows:
-        ts = _parse_ts(ts_str)
-        if not ts:
-            continue
+    for ts, (event_id, streamer, ts_str, attacker, victim, a_conf, v_conf, crop_filename,
+             _etype) in kill_rows:
         if not attacker and not victim:
             continue
         try:
@@ -867,15 +900,16 @@ def _build_matches(
     matches = [m for m in matches if m.kill_count >= min_kills]
     # Kill-rate OBSERVABILITY (2026-08-21, demoted from a drop-filter per user correction):
     # Apex fights run in PARALLEL -- multiple squads resolve simultaneously across POIs, so the
-    # global killfeed can legitimately show 5 squads dying inside a minute at a contested drop.
-    # There is no defensible kills/min bound for short windows; the grounded invariants are the
-    # lobby-size and ring-timeline caps enforced elsewhere (players<=62, span<=25min, kills<=90).
-    # High-rate matches are only LOGGED here so genuinely-odd footage (sped-up VODs, observer
-    # co-streams) stays visible for manual review; nothing is dropped on rate.
+    # global killfeed can legitimately show 5 squads dying inside a minute at a contested drop,
+    # and no kills/min bound over a short window separates that from junk. KNOWN OPEN GAP: the
+    # enforced invariants (players<=62 and span<=25min per match; kills<=90 on MERGES only --
+    # no per-streamer kill cap exists) do NOT block observer/all-lobby feeds or replay junk
+    # (e.g. 60 kills/9min clears every bound), so such records reach ELO and this log line is
+    # their only trace. The eventual fix is a mode/feed signal, not a rate bound.
     for mt in matches:
         dur_min = max((mt.end_time - mt.start_time).total_seconds() / 60.0, 0.5)
         rate = mt.kill_count / dur_min
-        if mt.kill_count >= MATCH_RATE_CAP_MIN_KILLS and rate >= MATCH_RATE_CAP_KILLS_PER_MIN:
+        if mt.kill_count >= MATCH_RATE_WATCH_MIN_KILLS and rate >= MATCH_RATE_WATCH_KILLS_PER_MIN:
             print(f"  [rate-watch] {mt.match_id}: {mt.kill_count} kills in {dur_min:.1f}min "
                   f"({rate:.1f}/min) -- unusually hot; kept (parallel fights make this possible).")
     matches.sort(key=lambda m: m.start_time)
@@ -958,6 +992,12 @@ def _merge_pair(primary: Match, secondary: Match,
                 # keep the primary stream's provenance back-link (its copy is retained)
                 source_event_id=k.source_event_id, crop_filename=k.crop_filename,
             )
+        else:
+            # Copy, never alias: the kill_order renumber below must not touch primary's
+            # original KillEvents -- the caller may still REJECT this merge (union caps),
+            # keeping primary on the board (review 2026-08-21: rejected merges corrupted
+            # the surviving match's kill_order through these shared references).
+            k = replace(k)
         merged_kills.append(k)
     for k in secondary.kills:
         if id(k) in matched_secondary:
