@@ -235,8 +235,6 @@
   "crypt-eo": "Crypto",
   "gibraltarbo": "Gibraltar",
   "pathfndera": "Pathfinder",
-  "rash": "Ash",
-  "nash": "Ash",
   "pathfinger": "Pathfinder",
   "horizont": "Horizon",
   "madmaggiebon": "MadMaggie",
@@ -248,13 +246,11 @@
   "bangalorba": "Bangalore",
   "gibraltarmo": "Gibraltar",
   "seyer": "Seer",
-  "sever": "Seer",
   "gibrelar": "Gibraltar",
   "pathfindrea": "Pathfinder",
   "pathfinderngo": "Pathfinder",
   "madmaggiesr": "MadMaggie",
   "rypto": "Crypto",
-  "wash": "Ash",
   "wraitha": "Wraith",
   "onuit": "Conduit",
   "xohorizonn": "Horizon",
@@ -281,5 +277,8 @@
   "pathfinderngog": "Pathfinder",
   "revena": "Revenant",
   "athfinr": "Pathfinder",
-  "calstic": "Caustic"
+  "calstic": "Caustic",
+  "gibraltarbdbb": "Gibraltar",
+  "bloodhouno": "Bloodhound",
+  "caustia": "Caustic"
 }

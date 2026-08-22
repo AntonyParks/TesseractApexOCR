@@ -18,6 +18,15 @@ from config import (
 # Path to the ranked leaderboard CSV (put apex_ranked_leaderboard.csv next to your scripts)
 APEX_LEADERBOARD_PATH = Path("apex_ranked_leaderboard.csv")
 
+# Real-word gamertag guard (review 2026-08-21): these tokens fuzzy-match a legend above
+# LEGEND_FUZZY_THRESHOLD (nash->Ash 0.857, sever->Seer 0.889, ...) yet are common real
+# words/names a genuine player could use as their gamertag. Folding such a bare token into a
+# legend deletes that player from parsing/ELO at first sight, with no log trail once the typo
+# DB caches it. Never learn these as typos and never treat them as legend names -- let them
+# flow through normal player-name handling. Garbled ANONYMIZED names are unaffected: those
+# carry digit suffixes, and any digit already skips legend folding entirely.
+LEGEND_TYPO_REAL_NAME_BLOCKLIST = frozenset({"rash", "nash", "wash", "sever"})
+
 
 class PlayerDatabase:
     """Manages player name database with temporal fuzzy matching and variant tracking."""
@@ -58,10 +67,19 @@ class PlayerDatabase:
             self.player_database = {}
             print("Starting with empty player database.")
 
+    @staticmethod
+    def _atomic_json_dump(obj, path: Path):
+        """Write JSON via a temp file + atomic replace. A force-kill mid-json.dump truncated
+        player_names.json (found 2026-08-21: parse error at char 335044 -> every later start
+        silently began with an EMPTY player DB); os.replace can't leave a half-written file."""
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        with tmp.open("w", encoding="utf-8") as f:
+            json.dump(obj, f, indent=2, ensure_ascii=False)
+        tmp.replace(path)
+
     def save_player_database(self):
         """Save player database to disk."""
-        with PLAYER_DB_PATH.open("w", encoding="utf-8") as f:
-            json.dump(self.player_database, f, indent=2, ensure_ascii=False)
+        self._atomic_json_dump(self.player_database, PLAYER_DB_PATH)
 
     def load_legend_typo_database(self):
         """Load learned legend typo mappings from disk."""
@@ -70,7 +88,12 @@ class PlayerDatabase:
                 with LEGEND_TYPO_DB_PATH.open("r", encoding="utf-8") as f:
                     content = f.read().strip()
                     if content:
-                        self.legend_typo_database = json.loads(content)
+                        # Filter blocklisted real-word keys on LOAD so stale entries (incl.
+                        # ones re-saved by an older process's in-memory copy) stay inert.
+                        self.legend_typo_database = {
+                            k: v for k, v in json.loads(content).items()
+                            if k not in LEGEND_TYPO_REAL_NAME_BLOCKLIST
+                        }
                         print(f"Loaded {len(self.legend_typo_database)} legend typo mappings.\n")
                     else:
                         print("Legend typo database file is empty. Using defaults.\n")
@@ -85,8 +108,7 @@ class PlayerDatabase:
 
     def save_legend_typo_database(self):
         """Save learned legend typo mappings to disk."""
-        with LEGEND_TYPO_DB_PATH.open("w", encoding="utf-8") as f:
-            json.dump(self.legend_typo_database, f, indent=2, ensure_ascii=False)
+        self._atomic_json_dump(self.legend_typo_database, LEGEND_TYPO_DB_PATH)
 
     def seed_legend_names(self):
         """Add all legend names to the player database as protected entries."""
@@ -309,6 +331,10 @@ class PlayerDatabase:
 
         token_low = token.lower().replace(" ", "")
 
+        # Real-word gamertags are never legend typos (see LEGEND_TYPO_REAL_NAME_BLOCKLIST)
+        if token_low in LEGEND_TYPO_REAL_NAME_BLOCKLIST:
+            return None
+
         # Check if we already know this typo
         if token_low in self.legend_typo_database:
             return self.legend_typo_database[token_low]
@@ -365,6 +391,10 @@ class PlayerDatabase:
             return False
 
         token_low = token.lower().replace(" ", "")
+
+        # Real-word gamertags are never treated as legend names (would drop a real player)
+        if token_low in LEGEND_TYPO_REAL_NAME_BLOCKLIST:
+            return False
 
         # Check exact match
         if token.title() in APEX_LEGENDS_CANONICAL or token in APEX_LEGENDS_CANONICAL:
