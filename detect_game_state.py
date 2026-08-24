@@ -110,7 +110,13 @@ _RE_MATCHMK    = re.compile(r"matchmak|[il1]n\s*qu[e3]u", re.I)   # Matchmaking 
 _R_TABS   = (0.28, 0.08, 0.72, 0.14)   # DEATH RECAP / SUMMARY / EXPERIENCE / PASSES
 _R_RANKED = (0.33, 0.13, 0.60, 0.31)   # RANKED ... Ranked Points (Lost)
 _R_BOTBAR = (0.50, 0.95, 1.00, 1.00)   # ... Return to Lobby ... Proceed ... Open Menu
-_R_PLACE  = (0.64, 0.48, 0.95, 0.78)   # MATCH PLACEMENT / Placement <N>  (best-effort; may be webcam-occluded)
+# Placement lives in the RIGHT half of the green 'MATCH SUMMARY' banner strip, which reads
+# 'SQUAD PLACED #N  |  TOTAL KILLS WITH SQUAD N' (2026-08-24: measured off captured endgame
+# frames). The old region (0.64,0.48,0.95,0.78) pointed at the player-CARD area below the
+# banner and OCR'd 'Kills / Assists / Knocks' stats instead -- it returned a placement on
+# 0 of 34 sampled recap frames, while this strip returns one on 9 of 34. Starts at x 0.62 to
+# stay CLEAR of the RANKED block (x 0.33-0.60), whose 'RANKED#2' text is a rank, not a finish.
+_R_PLACE  = (0.62, 0.10, 0.99, 0.26)   # 'SQUAD PLACED #N' on the MATCH SUMMARY banner
 
 # Confirmation anchors (>=2 required). Deliberately EXCLUDES 'Open Menu': that appears on the spectate
 # bottom bar too, so counting it would let spectate (which also shows 'Return to Lobby') reach 2 and
@@ -128,25 +134,25 @@ _CONFIRM_ANCHORS = (_RE_EXPERIENCE, _RE_PASSES, _RE_RECAP, _RE_RETLOBBY, _RE_RAN
 # expensive 3-region confirm only runs on post-death frames, not every gameplay frame.
 _RE_OPENMENU = re.compile(r"[o0]p[e3]n\s*m[e3]nu", re.I)
 
-# Placement on the summary screen. First try the 'Placement' label + integer (when OCR reads label and
-# value together). The recap lays LABELS and VALUES in separate columns, though, so the OCR often reads
-# 'Placement RP Total Placement Cost of Entry ... #3 ...' -- label and value far apart. So fall back to
-# a bare '#N' (1..20) WITHIN this region only: _R_PLACE is the mid-right MATCH PLACEMENT box, BELOW the
-# top-right rank overlays ('MASTER #819', 'APEX PREDATOR #132'), so a '#N' here is the finish, not a
-# rank. The 1..20 clamp rejects RP values; the region gate keeps ranks out (batch #3).
-# Placement: require the 'Placement' label IMMEDIATELY followed by the integer (the (?!\d) stops
-# 'Placement #132'-style ranks reading as #13). A bare '#N' fallback was tried and REVERTED: some
-# streams render a rank overlay ('MASTER #019', TAS.gg) INSIDE this region, so a lone '#N' -- even with
-# the label present nearby -- picks up the rank (Swole -> false #19). On a column-split OCR (label and
-# value in separate columns) this safely returns None rather than a wrong finish; placement is data-
-# only and wins are already covered by CHAMPIONS. A robust column-split read needs bounding-box
-# association (reader detail=1), deferred. (batch #3 -> hardened + safe, full recovery deferred.)
+# Placement on the summary screen. The banner strip spells it out as 'SQUAD PLACED #N', so the
+# PLACED-anchored _RE_PLACEMENT (shared with the transient death banner) is the primary parse.
+# _RE_SUMMARY_PLACE below stays as a secondary for the 'Placement <N>' label wording, which the
+# 2026-08-24 sample never produced (0 of 256 stored end-screen raws contain the word 'Placement')
+# but which costs nothing to keep.
+#
+# NEVER fall back to a bare '#N' here. That was tried and REVERTED: streams render rank overlays
+# ('MASTER #019', TAS.gg) and the summary's own RANKED block reads 'RANKED#2' -- a lone '#N' picks
+# up the rank as a finish (Swole -> false #19, Tkaimz -> false #2). Requiring the PLACED keyword is
+# what makes this region safe; the 1..20 clamp then rejects RP values and out-of-range misreads.
 _RE_SUMMARY_PLACE = re.compile(r"plac[e3]m[e3]nt\s*#?\s*0*(\d{1,2})(?!\d)", re.I)
 
 
 def _extract_summary_placement(text):
-    """Best-effort finishing placement (1..20) from the summary 'MATCH PLACEMENT' region, else None."""
-    m = _RE_SUMMARY_PLACE.search(text or "")
+    """Finishing placement (1..20) from the MATCH SUMMARY banner region, else None."""
+    n = extract_placement(text)          # 'SQUAD PLACED #N' (primary; keyword-anchored)
+    if n is not None:
+        return n
+    m = _RE_SUMMARY_PLACE.search(text or "")   # 'Placement <N>' label wording (secondary)
     if not m:
         return None
     n = int(m.group(1))
