@@ -738,6 +738,14 @@ RANKED_CHECK_FRAMES      = 3      # Frames sampled per ranked check during detec
 RANKED_NOT_RANKED_WAIT   = 120    # Seconds to wait when not in ranked before retrying
 RANKED_NOT_RANKED_STREAK = 3      # Consecutive not-ranked checks before waiting
 RANKED_MAX_WAIT_CYCLES   = 5      # Max wait cycles before giving up and rotating to next streamer
+NOT_INGAME_DROP_STREAK   = 3      # Consecutive rank-gate samples that found ZERO in-game frames before
+                                  # dropping this streamer immediately (2026-08-24). Distinct from the
+                                  # not-ranked streak above: zero in-game frames means the streamer is
+                                  # not in a MATCH at all (sat in lobby/menus the whole sample), which
+                                  # the slow streak+wait path only resolves after RANKED_NOT_RANKED_WAIT
+                                  # x RANKED_MAX_WAIT_CYCLES = 10 min of paid decode. Measured: the
+                                  # 10 dead-air streamers burned 41.8% of wall time warming up vs 3.4%
+                                  # for healthy ones; Slottingss spent 209 wall min for 66 decode min.
 
 # Master/Predator-only collection (bead 2mo). When True, the ranked-stream gate additionally requires
 # the streamer to be MASTER or PREDATOR (badge colour: purple / red -- see rank_gate.py), classified
@@ -781,6 +789,15 @@ SKIP_NON_ENGLISH_CROPS = True  # Suppress crop saving for flagged channels
 
 # ==================== AUTO-DISCOVERY ====================
 STREAM_REFRESH_INTERVAL = 1800  # Seconds between periodic top-stream re-queries (--top mode)
+# Refresh hysteresis (2026-08-24). Re-attaching a channel costs a streamlink+ffmpeg handshake, model
+# warm-up, killfeed detection and zone calibration before ANY row is produced, so churn is expensive:
+# the dead-air cohort lost 41.8% of wall time to warm-up (one 20.4-min attach decoded zero frames).
+# A channel must therefore be missing from the desired top-N for this many CONSECUTIVE refreshes
+# before we drop it -- one viewership dip no longer evicts a working stream.
+REFRESH_MISS_STREAK_TO_DROP    = 2
+# ...and a worker that produced a killfeed event this recently is never dropped by the refresh, even
+# if it fell out of the top-N: a stream actively mid-game is exactly what we want to keep watching.
+REFRESH_ACTIVITY_GRACE_SECONDS = 600
 TOP_STREAMS_COUNT       = 6     # Default number of top Apex streams to watch when no channels specified.
 # Set to 6 (2026-07-15), LIVE-VERIFIED @ 0.5s (scratchpad/live_probe.py): all 6 streams kept up, worst
 # lag 0.9s. Three throughput fixes this session lifted the multi-stream ceiling from 3 -> 6: (1) DML

@@ -774,6 +774,17 @@ class ChannelWorker(threading.Thread):
         self._last_victory_check: float = 0.0    # CHAMPION banner check throttle (endgame window only)
         self._won_this_game: bool = False        # latch: one victory game_end per game (cleared on
                                                  # the next game's squads_reset / game_begin)
+        self._last_event_ts: float = 0.0         # wall-clock of the last killfeed row we wrote. Proves
+                                                 # this worker is productive, so the periodic top-N
+                                                 # refresh won't evict it mid-game (see main()).
+        self._gate_no_ingame: bool = False        # last rank-gate sample saw ZERO in-game frames
+        self._no_ingame_streak: int = 0           # consecutive such samples -> drop early, don't
+                                                  # burn the full not-ranked wait cycle on a lobby-sitter
+        self._refresh_miss_streak: int = 0        # consecutive top-N refreshes this channel was absent
+                                                  # from; hysteresis against evicting a working stream
+        self._squad_eliminated: bool = False      # squad is OUT (SQUAD ELIMINATED / placement read).
+                                                  # Until this latches, a spectating streamer is still
+                                                  # watching their OWN squad's game -- see _check_end_screen.
 
     def stop(self):
         self._stop.set()
@@ -815,6 +826,7 @@ class ChannelWorker(threading.Thread):
         badge -- the only OCR here is the squads-HUD read that confirms the frame is in-game."""
         cached = rank_gate.cached_tier(self.streamer)
         if cached is not None:
+            self._gate_no_ingame = False
             return rank_gate.should_collect(cached)
 
         def ocr_region(reg):
@@ -846,8 +858,12 @@ class ChannelWorker(threading.Thread):
         tier = rank_gate.aggregate(votes, min_votes=MASTER_PRED_MIN_INGAME)
         if tier is None:
             # too few in-game frames (streamer still in lobby) -> undecided; do NOT cache, retry later.
+            # ZERO in-game frames is a stronger signal than "too few": the streamer isn't in a match at
+            # all. _detect_killfeed counts those to drop early instead of paying the full wait cycle.
+            self._gate_no_ingame = (len(votes) == 0)
             print(f"[{self.streamer}] Master/Pred check: only {len(votes)} in-game frame(s) — retrying.")
             return False
+        self._gate_no_ingame = False
         rank_gate.set_tier(self.streamer, tier)
         if RANK_GATE_SAMPLE_LOG and last_badge is not None:  # passive cross-rank sample capture (incl. Diamond in OTHER)
             rank_gate.record_sample(self.streamer, tier, last_badge[1], last_badge[2], last_badge[0])
@@ -884,10 +900,23 @@ class ChannelWorker(threading.Thread):
                            else self._sample_is_ranked(container))
                 if gate_ok:
                     not_ranked_streak = 0
+                    self._no_ingame_streak = 0
                     print(f"[{self.streamer}] Detection attempt {attempt}: "
                           f"only {len(regions)} line(s) found — "
                           f"{'master/pred' if MASTER_PRED_ONLY else 'ranked'} game active, retrying...")
                 else:
+                    # Zero in-game frames repeatedly = not in a match at all (lobby/menus/offline
+                    # scene). Drop now rather than paying RANKED_NOT_RANKED_WAIT x
+                    # RANKED_MAX_WAIT_CYCLES (~10 min) of decode to reach the same conclusion.
+                    if self._gate_no_ingame:
+                        self._no_ingame_streak += 1
+                        if self._no_ingame_streak >= NOT_INGAME_DROP_STREAK:
+                            print(f"[{self.streamer}] No in-game frames in "
+                                  f"{self._no_ingame_streak} consecutive rank-gate samples — "
+                                  f"not playing; dropping early, rotating to next streamer.")
+                            return []
+                    else:
+                        self._no_ingame_streak = 0
                     not_ranked_streak += 1
                     if not_ranked_streak >= RANKED_NOT_RANKED_STREAK:
                         wait_cycles += 1
@@ -1099,13 +1128,21 @@ class ChannelWorker(threading.Thread):
                         print(f"[Squads:{self.streamer}] skipping squads reads — "
                               f"{fw_cur}x{fh_cur} below {SQUADS_MIN_FRAME_HEIGHT}p (HUD counter unreliable)")
                         self._squads_lowres_logged = True
-                    if (SQUADS_TRACK_ENABLED and not _squads_lowres and not self._spectating
+                    if (SQUADS_TRACK_ENABLED and not _squads_lowres
+                            and not (self._spectating and self._squad_eliminated)
                             and (_squads_due or _squads_evt)):
-                        # not self._spectating (batch #1): while dead-spectating, the squads counter
-                        # shows the SPECTATED (same-lobby) game continuing to drain -- reading it would
-                        # mis-attribute those ongoing squad-wipes/placement to THIS (already-dead)
-                        # streamer. Skip squads tracking until spectate ends; cur re-syncs at the next
-                        # game's reset. (The killfeed IS still logged -- those are real opponent kills.)
+                        # Gate narrowed 2026-08-24 (was: any spectate). A dead streamer whose SQUAD is
+                        # still alive is spectating a TEAMMATE -- the counter on screen is their own
+                        # squad's game, and Apex placement is TEAM-based (a dead streamer whose team
+                        # wins placed #1), so those reads are legitimately theirs and must keep
+                        # flowing. Gating on ANY spectate is what made endgames invisible: reads
+                        # stopped at a median of 13 squads left while 739 more kill rows were still
+                        # captured, so 'deepest squads seen' measured when the STREAMER died rather
+                        # than how the SQUAD placed, and only 4% of matches ever reached <=3 squads.
+                        # Once the squad is actually out (_squad_eliminated, latched by the SQUAD
+                        # ELIMINATED banner / end screen) the remaining drain belongs to other squads,
+                        # so tracking stops there and cur re-syncs at the next game's reset.
+                        # (The killfeed IS logged throughout -- those are real opponent kills.)
                         self._last_squads_read = now
                         _evt_read = self._squads_read_asap
                         self._squads_read_asap = False
@@ -1219,6 +1256,7 @@ class ChannelWorker(threading.Thread):
                                     _bts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
                                     if new_match:
                                         self._won_this_game = False   # next game -> victory latch resets
+                                        self._squad_eliminated = False  # ...and the squad is alive again
                                         db_log.insert_boundary(self.streamer, _bts, "squads_reset",
                                             squads_before=cur, squads_after=sq, players_left=pl, source="squads")
                                     elif cur is not None and sq < cur:
@@ -1605,6 +1643,7 @@ class ChannelWorker(threading.Thread):
                 self._in_begin = True   # latch: one game_begin per begin span
                 self._in_lobby = False  # entering the next game -> allow the NEXT lobby to re-fire
                 self._won_this_game = False  # next game -> victory latch resets
+                self._squad_eliminated = False  # ...and the squad is alive again
                 print(f"[GameState:{self.streamer}] begin screen -> new match boundary (conf={gconf})")
                 try:
                     import db_log
@@ -1690,6 +1729,11 @@ class ChannelWorker(threading.Thread):
 
         # An end screen is present. Confirm over MIN_READS to reject a 1-frame blip; anchor at first sight.
         self._end_absent_n = 0
+        # The squad is OUT (this screen is the SQUAD ELIMINATED banner or the post-match summary).
+        # From here the squads counter's remaining drain belongs to OTHER squads, so this latch closes
+        # the spectate gate; before it, a spectating streamer is still watching their own squad's game
+        # and their reads keep flowing. Cleared at the next game's begin/squads_reset.
+        self._squad_eliminated = True
         # Save the recap frame for placement-region validation (the summary screen is up right now).
         if SAVE_END_SCREEN_FRAMES:
             try:
@@ -1726,6 +1770,8 @@ class ChannelWorker(threading.Thread):
                 parsed = parse_killfeed_line(best_text, self.db, event_time)
             if not parsed['event_type']:
                 continue
+            self._last_event_ts = time.time()   # productivity signal: the top-N refresh won't evict
+                                                # a worker that is actively producing killfeed rows
 
             # Async Gemini validation — enqueued non-blocking, processed in background
             if GEMINI_VALIDATE and crop is not None and parsed.get("event_type") == "Kill":
@@ -1941,12 +1987,37 @@ def main():
                 try:
                     fresh = get_top_apex_streams(top_n + 10, ranked_only=RANKED_STREAMS_ONLY)
                     active_names = {ww.username for ww in workers if ww.is_alive()}
-                    # Desired set: top top_n from fresh list, minus blocklist
-                    desired = [u for u in fresh if u not in STREAM_BLOCKLIST][:top_n]
+                    # Desired set: top top_n from fresh list, minus blocklist, minus streamers on the
+                    # unranked-mode cooldown. The worker-death rotation already filters _MODE_DROP_UNTIL;
+                    # this path did NOT, so a streamer just dropped for playing Mixtape could be
+                    # re-attached by the very next refresh and dropped again (2026-08-24).
+                    _now_r = time.time()
+                    desired = [u for u in fresh
+                               if u not in STREAM_BLOCKLIST
+                               and _MODE_DROP_UNTIL.get(u, 0.0) < _now_r][:top_n]
                     desired_set = set(desired)
                     # Stop workers watching channels that fell out of top list
                     for i, w in enumerate(workers):
                         if w.is_alive() and w.username not in desired_set:
+                            # Hysteresis + activity guard: re-attaching costs a full stream handshake,
+                            # model warm-up, killfeed detection and zone calibration before a single
+                            # row is produced (measured: the churned cohort lost 41.8% of wall time to
+                            # warm-up vs 3.4% for stable workers). So never evict a worker that is
+                            # actively producing rows, and require the channel to be absent for
+                            # REFRESH_MISS_STREAK_TO_DROP consecutive refreshes -- one viewership dip
+                            # must not throw away a working stream.
+                            if (w._last_event_ts
+                                    and _now_r - w._last_event_ts <= REFRESH_ACTIVITY_GRACE_SECONDS):
+                                w._refresh_miss_streak = 0
+                                print(f"[refresh] {w.username} outside top {top_n} but produced a row "
+                                      f"{int(_now_r - w._last_event_ts)}s ago — keeping.")
+                                continue
+                            w._refresh_miss_streak = getattr(w, "_refresh_miss_streak", 0) + 1
+                            if w._refresh_miss_streak < REFRESH_MISS_STREAK_TO_DROP:
+                                print(f"[refresh] {w.username} outside top {top_n} "
+                                      f"({w._refresh_miss_streak}/{REFRESH_MISS_STREAK_TO_DROP}) — "
+                                      f"keeping for now.")
+                                continue
                             replacement = next(
                                 (u for u in desired if u not in active_names and u != w.username),
                                 None,
@@ -1960,6 +2031,8 @@ def main():
                                 workers[i] = new_w
                                 new_w.start()
                                 active_names.add(replacement)
+                        elif w.is_alive():
+                            w._refresh_miss_streak = 0   # back in the desired set -> reset hysteresis
                     print(f"[refresh] Periodic refresh done. Watching: "
                           f"{[ww.username for ww in workers if ww.is_alive()]}")
                 except Exception as e:
