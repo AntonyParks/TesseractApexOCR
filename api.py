@@ -239,15 +239,20 @@ def gemini_stats():
 
 @app.get("/rankings")
 def get_rankings(
-    min_matches: int = Query(5, ge=1),
+    min_matches: int = Query(10, ge=1),
     limit: int = Query(100, ge=1, le=1000),
     offset: int = Query(0, ge=0),
 ):
     """Player leaderboard ranked by the conservative Glicko-2 estimate (mu - 2*rd), descending.
 
-    Defaults to min_matches=5 so the board shows only players with enough games to have earned a
-    rating; unproven players are 'provisional' (pass min_matches=1 to include them). Match-count is
-    the gate because rd does not converge under this dataset's sparse per-match coverage."""
+    Defaults to min_matches=10 (raised from 5 on 2026-08-24, user call) so the board shows only
+    players with enough games to have earned a rating; unproven players are 'provisional' (pass
+    min_matches=1 to include them). Match-count is the gate because rd does not converge under this
+    dataset's sparse per-match coverage. WHY 10: at min 5, eight of the top twenty slots were players
+    with ZERO deaths ever observed (e.g. 1723 elo on 5 games, 7 kills / 0 deaths) -- a player only
+    ever seen killing, never dying, is never penalised, and mu - 2*rd does not suppress them because
+    rd is near-identical across that cohort. Requiring 10 games removes the artifact entirely
+    (0 of the top 20) and leaves 123 rated players."""
     if not elo_db.ELO_DB_PATH.exists():
         raise HTTPException(status_code=503, detail="ELO database not found. Run reprocess.py first.")
     players = elo_db.get_rankings(limit=limit, offset=offset, min_matches=min_matches)

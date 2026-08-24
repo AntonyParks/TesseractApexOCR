@@ -32,6 +32,36 @@ def log(msg: str) -> None:
     print(f"[{datetime.now():%H:%M:%S}] {msg}", flush=True)
 
 
+# Detector lines worth surfacing from the captured reprocess.py output. capture_output swallows
+# the child's stdout entirely and it was only ever shown on FAILURE, so on every successful cycle
+# these were produced and discarded: grepping the whole operator log found zero of them (2026-08-24).
+# That silently disabled the [rate-watch] line documented as the only trace of observer/all-lobby
+# feed contamination, and made the per-cycle dedup count unobservable. Echo just these prefixes --
+# not the whole reprocess transcript, which is thousands of lines.
+_ECHO_PREFIXES = ("[dedup]", "[rate-watch]", "[merge]")
+_ECHO_MAX = {"[merge]": 6}   # merges can be numerous; cap the noisiest kind per cycle
+
+
+def _echo_detector_lines(stdout: str) -> None:
+    """Forward the detector's dedup/merge/rate-watch lines to our stdout (the operator log)."""
+    shown: dict = {}
+    for line in (stdout or "").splitlines():
+        s = line.strip()
+        for pfx in _ECHO_PREFIXES:
+            if not s.startswith(pfx):
+                continue
+            cap = _ECHO_MAX.get(pfx)
+            n = shown.get(pfx, 0)
+            if cap is not None and n >= cap:
+                if n == cap:
+                    log(f"  {pfx} ... (further {pfx} lines suppressed this cycle)")
+                    shown[pfx] = n + 1
+                break
+            shown[pfx] = n + 1
+            log(f"  {s}")
+            break
+
+
 def base_rebuild(temp_db: Path, killfeed_db: Path) -> None:
     """Full clean-slate ELO rebuild (NO dedupe) into temp_db, as a fresh subprocess."""
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
@@ -41,6 +71,7 @@ def base_rebuild(temp_db: Path, killfeed_db: Path) -> None:
     )
     if r.returncode != 0:
         raise RuntimeError(f"base rebuild failed (exit {r.returncode}):\n{r.stdout[-1500:]}\n{r.stderr[-1500:]}")
+    _echo_detector_lines(r.stdout)
 
 
 def clean_and_cache(temp_db: Path, map_path: Path) -> int:
