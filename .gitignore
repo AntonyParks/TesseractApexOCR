@@ -8,6 +8,7 @@ __pycache__/
 # Local Configs & Executables
 .env
 rank_cache.json
+stream_profile.json
 .env.local
 cloudflared.exe
 .idea/
