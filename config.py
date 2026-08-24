@@ -788,16 +788,16 @@ NON_ENGLISH_THRESHOLD  = 5     # Consecutive non-Latin OCR lines before flagging
 SKIP_NON_ENGLISH_CROPS = True  # Suppress crop saving for flagged channels
 
 # ==================== AUTO-DISCOVERY ====================
-STREAM_REFRESH_INTERVAL = 1800  # Seconds between periodic top-stream re-queries (--top mode)
-# Refresh hysteresis (2026-08-24). Re-attaching a channel costs a streamlink+ffmpeg handshake, model
-# warm-up, killfeed detection and zone calibration before ANY row is produced, so churn is expensive:
-# the dead-air cohort lost 41.8% of wall time to warm-up (one 20.4-min attach decoded zero frames).
-# A channel must therefore be missing from the desired top-N for this many CONSECUTIVE refreshes
-# before we drop it -- one viewership dip no longer evicts a working stream.
-REFRESH_MISS_STREAK_TO_DROP    = 2
-# ...and a worker that produced a killfeed event this recently is never dropped by the refresh, even
-# if it fell out of the top-N: a stream actively mid-game is exactly what we want to keep watching.
-REFRESH_ACTIVITY_GRACE_SECONDS = 600
+STREAM_REFRESH_INTERVAL = 1800  # Seconds between periodic top-stream re-queries (--top mode). The
+                                # refresh NEVER evicts a live worker for falling out of the top N
+                                # (user call, 2026-08-24): once collection starts on a stream we keep
+                                # it until the stream ends or a real drop gate fires (not-ranked,
+                                # unranked-mode drop, no killfeed found, offline liveness sweep).
+                                # Re-attaching costs a handshake + model warm-up + detection +
+                                # calibration before a single row appears -- the churned cohort lost
+                                # 41.8% of wall time to warm-up vs 3.4% for stable workers -- and a
+                                # viewership dip says nothing about data quality. Replacement is the
+                                # rotation block's job, on actual worker death.
 TOP_STREAMS_COUNT       = 6     # Default number of top Apex streams to watch when no channels specified.
 # Set to 6 (2026-07-15), LIVE-VERIFIED @ 0.5s (scratchpad/live_probe.py): all 6 streams kept up, worst
 # lag 0.9s. Three throughput fixes this session lifted the multi-stream ceiling from 3 -> 6: (1) DML

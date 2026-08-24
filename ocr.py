@@ -34,6 +34,7 @@ from database import PlayerDatabase
 from detect_killfeed import detect_for_stream, detect_killfeed_from_frame, detect_content_x_bounds, open_stream, _get_frame_dimensions
 from detect_ranked import is_ranked_game
 from detect_squads import read_squads_left
+import stream_profile
 from detect_game_state import read_game_state, read_end_screen, read_victory_banner
 import rank_gate
 from parsers import parse_killfeed_line
@@ -780,8 +781,7 @@ class ChannelWorker(threading.Thread):
         self._gate_no_ingame: bool = False        # last rank-gate sample saw ZERO in-game frames
         self._no_ingame_streak: int = 0           # consecutive such samples -> drop early, don't
                                                   # burn the full not-ranked wait cycle on a lobby-sitter
-        self._refresh_miss_streak: int = 0        # consecutive top-N refreshes this channel was absent
-                                                  # from; hysteresis against evicting a working stream
+        self._profile_logged: bool = False        # one stream_profile outcome per attach, not per check
         self._squad_eliminated: bool = False      # squad is OUT (SQUAD ELIMINATED / placement read).
                                                   # Until this latches, a spectating streamer is still
                                                   # watching their OWN squad's game -- see _check_end_screen.
@@ -878,10 +878,23 @@ class ChannelWorker(threading.Thread):
         attempt = 0
         not_ranked_streak = 0
         wait_cycles = 0
+
+        def _profile(outcome: str) -> None:
+            """Record ONE outcome per attach attempt (see stream_profile: this is the evidence that
+            stops rotation re-picking a channel that isn't playing ranked today)."""
+            if self._profile_logged:
+                return
+            self._profile_logged = True
+            try:
+                stream_profile.record(self.username, outcome)
+            except Exception:
+                pass
+
         while not self._stop.is_set():
             attempt += 1
             if attempt > DETECT_MAX_ATTEMPTS:
                 print(f"[{self.streamer}] No killfeed found after {DETECT_MAX_ATTEMPTS} attempts — dropping, rotating to next streamer.")
+                _profile(stream_profile.NOT_RANKED)
                 return []
             regions, n_read = detect_for_stream(
                 container, fw, fh,
@@ -893,6 +906,10 @@ class ChannelWorker(threading.Thread):
                 coords = [(r['left'], r['top'], r['width'], r['height']) for r in regions]
                 print(f"[{self.streamer}] Detected {len(regions)} killfeed lines "
                       f"(attempt {attempt}, {n_read} frames): {coords}")
+                # Deliberately NOT recorded as a ranked hit: a killfeed only proves they are in a
+                # MATCH, and Mixtape has one too. The positive is recorded when the mid-session
+                # badge recheck confirms ranked (see _check_ranked_mode), so the profile counts
+                # confirmed ranked sessions rather than "was playing something".
                 return regions
 
             if RANKED_STREAMS_ONLY:
@@ -914,6 +931,7 @@ class ChannelWorker(threading.Thread):
                             print(f"[{self.streamer}] No in-game frames in "
                                   f"{self._no_ingame_streak} consecutive rank-gate samples — "
                                   f"not playing; dropping early, rotating to next streamer.")
+                            _profile(stream_profile.NO_INGAME)
                             return []
                     else:
                         self._no_ingame_streak = 0
@@ -923,6 +941,7 @@ class ChannelWorker(threading.Thread):
                         if wait_cycles >= RANKED_MAX_WAIT_CYCLES:
                             print(f"[{self.streamer}] Not in ranked after "
                                   f"{wait_cycles} wait cycles — dropping, rotating to next streamer.")
+                            _profile(stream_profile.NOT_RANKED)
                             return []
                         print(f"[{self.streamer}] Not in ranked game — "
                               f"waiting {RANKED_NOT_RANKED_WAIT}s before retry "
@@ -1329,6 +1348,14 @@ class ChannelWorker(threading.Thread):
                                 _rk_ok = True   # a failed read is not evidence of a mode switch
                             if _rk_ok:
                                 self._ranked_recheck_fails = 0
+                                # Confirmed ranked play this session -> the profile's positive
+                                # evidence (latched to once per attach by _profile_logged).
+                                if not self._profile_logged:
+                                    self._profile_logged = True
+                                    try:
+                                        stream_profile.record(self.username, stream_profile.RANKED)
+                                    except Exception:
+                                        pass
                             else:
                                 self._ranked_recheck_fails += 1
                                 print(f"[{self.streamer}] ranked-badge recheck: absent on a "
@@ -1342,6 +1369,14 @@ class ChannelWorker(threading.Thread):
                                           f"{RANKED_MODE_DROP_COOLDOWN_SECONDS // 60}min.")
                                     _MODE_DROP_UNTIL[self.username] = (
                                         time.time() + RANKED_MODE_DROP_COOLDOWN_SECONDS)
+                                    # Persistent counterpart to the in-memory cooldown above, which
+                                    # is lost on every daily restart: after enough unranked sessions
+                                    # today, rotation stops re-picking this channel entirely.
+                                    try:
+                                        stream_profile.record(self.username,
+                                                              stream_profile.NOT_RANKED)
+                                    except Exception:
+                                        pass
                                     try:
                                         container.close()
                                     except Exception:
@@ -1996,45 +2031,21 @@ def main():
                                if u not in STREAM_BLOCKLIST
                                and _MODE_DROP_UNTIL.get(u, 0.0) < _now_r][:top_n]
                     desired_set = set(desired)
-                    # Stop workers watching channels that fell out of top list
-                    for i, w in enumerate(workers):
-                        if w.is_alive() and w.username not in desired_set:
-                            # Hysteresis + activity guard: re-attaching costs a full stream handshake,
-                            # model warm-up, killfeed detection and zone calibration before a single
-                            # row is produced (measured: the churned cohort lost 41.8% of wall time to
-                            # warm-up vs 3.4% for stable workers). So never evict a worker that is
-                            # actively producing rows, and require the channel to be absent for
-                            # REFRESH_MISS_STREAK_TO_DROP consecutive refreshes -- one viewership dip
-                            # must not throw away a working stream.
-                            if (w._last_event_ts
-                                    and _now_r - w._last_event_ts <= REFRESH_ACTIVITY_GRACE_SECONDS):
-                                w._refresh_miss_streak = 0
-                                print(f"[refresh] {w.username} outside top {top_n} but produced a row "
-                                      f"{int(_now_r - w._last_event_ts)}s ago — keeping.")
-                                continue
-                            w._refresh_miss_streak = getattr(w, "_refresh_miss_streak", 0) + 1
-                            if w._refresh_miss_streak < REFRESH_MISS_STREAK_TO_DROP:
-                                print(f"[refresh] {w.username} outside top {top_n} "
-                                      f"({w._refresh_miss_streak}/{REFRESH_MISS_STREAK_TO_DROP}) — "
-                                      f"keeping for now.")
-                                continue
-                            replacement = next(
-                                (u for u in desired if u not in active_names and u != w.username),
-                                None,
-                            )
-                            if replacement:
-                                print(f"[refresh] {w.username} dropped from top {top_n} — "
-                                      f"replacing with {replacement}")
-                                w.stop()
-                                active_names.discard(w.username)
-                                new_w = ChannelWorker(replacement, db, db_lock)
-                                workers[i] = new_w
-                                new_w.start()
-                                active_names.add(replacement)
-                        elif w.is_alive():
-                            w._refresh_miss_streak = 0   # back in the desired set -> reset hysteresis
-                    print(f"[refresh] Periodic refresh done. Watching: "
-                          f"{[ww.username for ww in workers if ww.is_alive()]}")
+                    # A LIVE worker is never evicted for falling out of the top N (user call,
+                    # 2026-08-24). Once collection has started on a stream we keep it until the
+                    # stream ends or one of the real drop gates fires (not-ranked / unranked-mode
+                    # drop / no killfeed found / offline liveness sweep). Rationale: re-attaching
+                    # costs a stream handshake, model warm-up, killfeed detection and zone
+                    # calibration before a single row is produced -- the churned cohort lost 41.8%
+                    # of wall time to warm-up versus 3.4% for stable workers -- and a viewership
+                    # dip says nothing about whether the stream is still producing good ranked
+                    # data. The refresh therefore only FILLS slots whose worker has died; the
+                    # rotation block below owns replacement, and it already picks from the fresh
+                    # top-N list with the same cooldown filter.
+                    alive = [ww.username for ww in workers if ww.is_alive()]
+                    _out = [u for u in alive if u not in desired_set]
+                    print(f"[refresh] Watching: {alive}"
+                          + (f" (outside top {top_n}, kept: {_out})" if _out else ""))
                 except Exception as e:
                     print(f"[refresh] Twitch API error during periodic refresh: {e}")
 
@@ -2072,12 +2083,18 @@ def main():
                             fresh = get_top_apex_streams(top_n + 10, ranked_only=RANKED_STREAMS_ONLY)
                             # Skip streamers recently dropped for playing an unranked mode
                             # (Mixtape/TDM) -- re-picking them just re-discovers the same session.
+                            # stream_profile adds the PERSISTENT layer the in-memory cooldown can't:
+                            # it drops channels already proven non-ranked TODAY (surviving restarts)
+                            # and orders the rest by their lifetime ranked hit rate, so rotation
+                            # tries proven grinders before unknowns and unknowns before known misses.
                             _now = time.time()
-                            replacement = next(
-                                (u for u in fresh
-                                 if u not in active and _MODE_DROP_UNTIL.get(u, 0.0) < _now),
-                                w.username,
-                            )
+                            _cands = [u for u in fresh
+                                      if u not in active and _MODE_DROP_UNTIL.get(u, 0.0) < _now]
+                            try:
+                                _cands = stream_profile.rank_candidates(_cands)
+                            except Exception:
+                                pass
+                            replacement = next(iter(_cands), w.username)
                         except Exception as e:
                             print(f"[rotation] Twitch API error: {e} — retrying {w.username}")
 
