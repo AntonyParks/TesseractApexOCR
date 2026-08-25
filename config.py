@@ -40,6 +40,19 @@ TWITCH_CHANNELS = {
     "shivfps":    "ShivFPS",
 }
 STREAM_QUALITY = "best"          # streamlink quality: "best", "1080p60", "720p60"
+MIN_STREAM_HEIGHT = 900          # Drop a stream outright below this vertical resolution (user call,
+                                 # 2026-08-24). Previously only the squads COUNTER read was gated at
+                                 # 900p while the killfeed was still OCR'd, which was poor value on
+                                 # both sides of the trade. Measured over the sub-900p cohort
+                                 # (7 channels, mostly 1280x720): mean victim confidence 0.387 vs
+                                 # 0.529 for 900p+, i.e. BELOW the CONF_FLOOR of 0.5 that gates ELO
+                                 # participation -- the average low-res row could not be rated even
+                                 # when captured. Worst cases were far worse (Orioless_ 0.096 conf,
+                                 # 14% of victim names with no vowel at all). They contributed just
+                                 # 0.31% of all combat rows, and each cost a worker slot: median 30
+                                 # combat rows per sub-900p channel against 104 for 900p+. So the
+                                 # slot is worth ~3.5x more pointed at a higher-resolution stream.
+                                 # Set to 0 to disable the gate and collect at any resolution.
 # Decode-side frame decimation (2026-08-04): the pipeline only OCRs ~2 fps but the worker THREADS were
 # decoding every 60 fps frame in-process (GIL-bound), which starved throughput to ~0.05 fps/worker
 # (measured). Push an 'fps' filter into the ffmpeg subprocess so the 60->N fps decode happens OUT of

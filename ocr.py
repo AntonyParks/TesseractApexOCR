@@ -977,6 +977,21 @@ class ChannelWorker(threading.Thread):
         # Get frame dimensions from stream metadata
         fw, fh = _get_frame_dimensions(container)
 
+        # Resolution gate: below MIN_STREAM_HEIGHT the killfeed OCRs too poorly to be worth a worker
+        # slot (see the config note -- mean victim confidence there sits under CONF_FLOOR, so the
+        # average row cannot enter ELO anyway). Checked HERE, before killfeed detection and zone
+        # calibration, so a low-res stream costs one handshake rather than a full attach. Recorded to
+        # stream_profile so rotation stops re-picking it today; resolution is a stable property, but
+        # the daily reset still lets a streamer who upgrades their broadcast come back tomorrow.
+        if MIN_STREAM_HEIGHT and fh and fh < MIN_STREAM_HEIGHT:
+            print(f"[{self.streamer}] {fw}x{fh} is below {MIN_STREAM_HEIGHT}p — killfeed OCR too "
+                  f"unreliable to be worth a slot; dropping, rotating to next streamer.")
+            try:
+                stream_profile.record(self.username, stream_profile.LOW_RES)
+            except Exception:
+                pass
+            return
+
         # Detect black bars and stretch factors from the first available frame
         for packet in container.demux(video=0):
             try:

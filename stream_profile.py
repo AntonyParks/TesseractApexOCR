@@ -36,6 +36,7 @@ _PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stream_profile
 RANKED     = "ranked"       # killfeed found while the ranked/master-pred gate was satisfied
 NOT_RANKED = "not_ranked"   # gate never passed: wait cycles exhausted, or a mid-session mode drop
 NO_INGAME  = "no_ingame"    # repeated rank-gate samples saw ZERO in-game frames (lobby-sitter)
+LOW_RES    = "low_res"      # broadcast below MIN_STREAM_HEIGHT -- killfeed OCR not worth a slot
 
 # Attempts today with zero ranked hits before we stop re-picking this channel until tomorrow.
 STREAM_PROFILE_DAILY_MISSES = 3
@@ -102,11 +103,15 @@ def record(streamer: str, outcome: str) -> None:
 
 
 def should_skip(streamer: str) -> bool:
-    """True when this channel has been tried enough times TODAY with no ranked play to conclude they
-    are not grinding ranked today. Never permanent: the daily roll in _entry clears it."""
+    """True when this channel is not worth attaching to again TODAY. Never permanent: the daily roll
+    in _entry clears it, so a streamer who changes mode -- or upgrades their broadcast -- returns."""
     e = _load().get((streamer or "").lower())
     if not isinstance(e, dict) or e.get("day") != _today():
         return False
+    # Resolution is a STABLE property of the broadcast, so one observation settles it for the day --
+    # unlike game mode, which needs repeated misses before we conclude anything.
+    if e.get("last") == LOW_RES:
+        return True
     return (int(e.get("day_attempts", 0)) >= STREAM_PROFILE_DAILY_MISSES
             and int(e.get("day_ranked", 0)) == 0)
 
