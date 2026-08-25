@@ -90,6 +90,21 @@ MERGE_MAX_UNION_PLAYERS = 62   # reject a pair-merge whose union exceeds a physi
                                # inflation or a glued fragment chain compounding (the observed
                                # failure: 3 fragments chaining into one 86-"player" record).
                                # Keeping the two separate views is the safe failure.
+                               # OVERRIDDEN by MERGE_STRONG_EVIDENCE below -- measured 2026-08-24,
+                               # this ceiling was rejecting genuine co-lobby merges: two views of
+                               # ONE lobby produce ~76-86 distinct name STRINGS because OCR garbles
+                               # the same player differently in each feed (axle5950 / axle98b8,
+                               # pathfinder3819 / pathfinder7059), and clustering near-duplicates
+                               # only recovers ~7 of them. 18 same-lobby pairs were being refused.
+MERGE_STRONG_EVIDENCE = 8      # shared events (kills + fingerprints, at ONE consistent skew) above
+                               # which the players ceiling is ignored. Calibrated against a control
+                               # of 393 random unrelated cross-channel match pairs: their shared-
+                               # event count maxed out at ZERO -- the fingerprint has no measurable
+                               # false-positive rate, so 8 agreeing events is overwhelming proof of
+                               # a shared lobby and must outrank a name-count heuristic. The chained-
+                               # fragments failure this ceiling was built for CANNOT reach 8 (kills
+                               # from different games share nothing), and the SPAN cap remains the
+                               # real chaining guard. Kills and span caps still apply unconditionally.
 MERGE_MAX_UNION_KILLS = 90     # junk backstop only (70->90 per user: heavy respawn cycling
                                # can push real games past 70 death events; the SPAN cap is
                                # the real chained-games guard -- ring timeline hard-limits
@@ -920,6 +935,38 @@ def _build_matches(
 # Cross-streamer merging (same real lobby observed by multiple streamers)
 # ---------------------------------------------------------------------------
 
+def _rateable_players(m: "Match") -> int:
+    """Distinct NON-anonymized identities in a match.
+
+    players_observed counts raw name STRINGS, which badly overstates a lobby: anonymized
+    Legend#### labels are 20% of all names seen and the same legend spawns many suffixes
+    (pathfinder3819 / pathfinder7059 are two labels, not two identities we can rate), and they
+    are excluded from ratings anyway. Counting only rateable names makes MERGE_MAX_UNION_PLAYERS
+    mean what it claims -- real players against a 60-slot lobby. Measured 2026-08-24: 3 matches
+    exceed 62 on raw names, only 2 on rateable ones.
+
+    elo_engine imports this module, so the detector is imported lazily at call time to avoid the
+    circular import; if it is unavailable we fall back to the raw count (the conservative answer).
+    """
+    try:
+        from elo_engine import _is_anonymized_player as _anon
+    except Exception:
+        return m.players_observed
+    seen: set[str] = set()
+    for k in m.kills:
+        for n in (k.attacker, k.victim):
+            n = (n or "").strip()
+            if not n:
+                continue
+            try:
+                if _anon(n):
+                    continue
+            except Exception:
+                pass
+            seen.add(n.lower())
+    return len(seen)
+
+
 def _shared_event_pairs(events1: list[KillEvent], events2: list[KillEvent]) -> list[tuple[KillEvent, KillEvent]]:
     """Pair up events that appear in BOTH lists at ONE consistent clock offset.
 
@@ -1085,7 +1132,18 @@ def merge_cross_streamer_matches(matches: list[Match]) -> list[Match]:
                     continue
                 kill_pairs = _shared_event_pairs(primary.kills, secondary.kills)
                 merged = _merge_pair(primary, secondary, all_pairs, kill_pairs)
-                if (merged.players_observed > MERGE_MAX_UNION_PLAYERS
+                # Overwhelming shared-event evidence outranks the name-count ceiling: the union
+                # being "too many players" is usually OCR garble inflating one lobby's name list,
+                # not two lobbies glued together (see MERGE_STRONG_EVIDENCE). Kills and span stay
+                # unconditional -- those are physical bounds (respawn ceiling, ring timeline).
+                _strong = len(all_pairs) >= MERGE_STRONG_EVIDENCE
+                # Cheap raw check first; only pay the rateable-identity recount when it trips.
+                _over_players = merged.players_observed > MERGE_MAX_UNION_PLAYERS
+                _rateable = None
+                if _over_players:
+                    _rateable = _rateable_players(merged)
+                    _over_players = _rateable > MERGE_MAX_UNION_PLAYERS
+                if ((_over_players and not _strong)
                         or merged.kill_count > MERGE_MAX_UNION_KILLS
                         or (merged.end_time - merged.start_time).total_seconds()
                             > MERGE_MAX_UNION_SPAN_SECONDS):
@@ -1093,6 +1151,10 @@ def merge_cross_streamer_matches(matches: list[Match]) -> list[Match]:
                     # refuse to chain further; both views stay on the board (the same
                     # conservative outcome as never having merged this pair).
                     continue
+                if _over_players:
+                    print(f"  [merge] union has {_rateable} rateable identities "
+                          f"(> {MERGE_MAX_UNION_PLAYERS}) but {len(all_pairs)} shared events "
+                          f"prove one lobby — merging anyway.")
                 print(f"  [merge] {secondary.match_id} ({secondary.kill_count} kills) merged into "
                       f"{merged.match_id} -> {merged.kill_count} kills, "
                       f"{merged.players_observed} players "
