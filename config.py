@@ -825,3 +825,19 @@ LIVENESS_CHECK_INTERVAL = 120   # Seconds between liveness sweeps (all modes) â€
                                  # (confirmed 2026-07-01: Apryze's worker stayed "alive" and kept
                                  # OCR-ing/parsing a stale post-match results screen for 25+ minutes
                                  # after Twitch confirmed the stream had actually ended).
+
+WORKER_STALL_RESTART_SECONDS = 120  # Force-restart a worker that is attached to a still-LIVE stream
+                                    # but has decoded no frames for this long. The liveness sweep
+                                    # above only catches "stream ENDED, worker still chewing"; it asks
+                                    # Twitch whether the channel is offline and does nothing when the
+                                    # answer is no. The opposite failure has no detector at all:
+                                    # 2026-08-24 16:33:17-16:43:23 Sweetdreams' worker produced ZERO
+                                    # rows of any kind -- no events AND no squads_read heartbeats --
+                                    # for ten minutes while four other channels logged normally, and
+                                    # a replay of that exact footage yields 1,503 reads including a
+                                    # complete won ranked game (bead 0cg). Frames-decoded is the right
+                                    # signal because it is CONTENT-INDEPENDENT: a quiet game still
+                                    # decodes at FRAME_PROCESS_INTERVAL, a wedged pipe decodes nothing,
+                                    # whereas _last_event_ts would make a kill-free game look dead.
+                                    # At 2fps this is ~240 missed frames, far beyond any normal hiccup.
+                                    # Set 0 to disable.

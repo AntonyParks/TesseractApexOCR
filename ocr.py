@@ -778,6 +778,12 @@ class ChannelWorker(threading.Thread):
         self._last_event_ts: float = 0.0         # wall-clock of the last killfeed row we wrote. Proves
                                                  # this worker is productive, so the periodic top-N
                                                  # refresh won't evict it mid-game (see main()).
+        self._last_frame_ts: float = 0.0         # wall-clock of the last DECODED frame. Pipe-health
+                                                 # heartbeat for the stall watchdog in main(): unlike
+                                                 # _last_event_ts it is content-independent, so a game
+                                                 # with no kills still ticks it. Stays 0.0 until the
+                                                 # first frame arrives, which is what keeps a worker
+                                                 # that is merely still warming up from being killed.
         self._gate_no_ingame: bool = False        # last rank-gate sample saw ZERO in-game frames
         self._no_ingame_streak: int = 0           # consecutive such samples -> drop early, don't
                                                   # burn the full not-ranked wait cycle on a lobby-sitter
@@ -1065,6 +1071,10 @@ class ChannelWorker(threading.Thread):
                         break
 
                     now = time.time()
+                    # Pipe-health heartbeat: stamped on EVERY decoded frame, deliberately BEFORE the
+                    # FRAME_PROCESS_INTERVAL gate below, so it measures whether the stream is still
+                    # delivering rather than whether we chose to process this frame (bead 0cg).
+                    self._last_frame_ts = now
                     if now - last_process < FRAME_PROCESS_INTERVAL:
                         continue
                     last_process = now
@@ -2076,9 +2086,32 @@ def main():
                     live_workers = [w for w in workers if w.is_alive() and not w._stop.is_set()]
                     live_status = is_streams_live([w.username for w in live_workers])
                     for i, w in enumerate(workers):
-                        if w in live_workers and not live_status.get(w.username, True):
+                        if w not in live_workers:
+                            continue
+                        _still_live = live_status.get(w.username, True)
+                        if not _still_live:
                             print(f"[{w.streamer}] Stream confirmed offline via Twitch API — "
                                   f"stopping stale worker (was still decoding after stream end).")
+                            w.stop()
+                            new_w = ChannelWorker(w.username, db, db_lock)
+                            workers[i] = new_w
+                            new_w.start()
+                            continue
+                        # --- Stall watchdog: attached to a LIVE stream but decoding nothing ---
+                        # The offline check above cannot see this: Twitch says the channel is up, so
+                        # the worker is left alone no matter how long it has been silent. Only fires
+                        # once frames have actually flowed (_last_frame_ts > 0), so a worker still in
+                        # warm-up -- streamlink handshake, killfeed detection, zone calibration -- is
+                        # never killed and cannot restart-loop. See bead 0cg for the ten-minute
+                        # blackout that motivated this.
+                        _stall = WORKER_STALL_RESTART_SECONDS
+                        if not _stall or w._last_frame_ts <= 0.0:
+                            continue
+                        _silent = time.time() - w._last_frame_ts
+                        if _silent >= _stall:
+                            print(f"[{w.streamer}] STALLED — no decoded frame for {_silent:.0f}s "
+                                  f"while Twitch reports the stream LIVE. Forcing a restart "
+                                  f"(last killfeed row {time.time() - w._last_event_ts:.0f}s ago).")
                             w.stop()
                             new_w = ChannelWorker(w.username, db, db_lock)
                             workers[i] = new_w

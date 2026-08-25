@@ -102,6 +102,16 @@ _vision_call_lock = threading.Lock()
 _last_vision_call = [0.0]
 _VISION_MIN_INTERVAL = 1.0
 
+# HARD BOUND ON A VISION CALL (2026-08-25, bead 0cg). This call runs INSIDE a ChannelWorker's demux
+# loop -- ocr.py notes it "briefly stalls this worker's demux once a minute" -- so however long it
+# blocks, that worker decodes nothing and captures nothing. The SDK default is a 600s timeout with 2
+# retries, i.e. a single wedged request can freeze one streamer's capture for ~30 MINUTES with no
+# error and no log line. A normal classification takes 2-3s, so 20s is ~7x headroom; one retry caps
+# the worst case near 40s, comfortably under WORKER_STALL_RESTART_SECONDS (120) so a slow call can
+# never itself trip the stall watchdog.
+_VISION_TIMEOUT_SECONDS = 20.0
+_VISION_MAX_RETRIES = 1
+
 
 def _get_anthropic_client():
     """Return a cached Anthropic client, or None if the SDK or ANTHROPIC_API_KEY is unavailable."""
@@ -114,7 +124,11 @@ def _get_anthropic_client():
                 return None
             try:
                 import anthropic
-                _anthropic_client = anthropic.Anthropic(api_key=key)
+                _anthropic_client = anthropic.Anthropic(
+                    api_key=key,
+                    timeout=_VISION_TIMEOUT_SECONDS,
+                    max_retries=_VISION_MAX_RETRIES,
+                )
             except Exception as e:
                 print(f"[Calibrate] Anthropic client init failed: {type(e).__name__}: {e}")
                 return None
