@@ -37,6 +37,7 @@ from detect_squads import read_squads_left
 import stream_profile
 from detect_game_state import read_game_state, read_end_screen, read_victory_banner
 import rank_gate
+import killfeed_pairs
 from parsers import parse_killfeed_line
 
 # ---------------------------------------------------------------------------
@@ -1449,6 +1450,15 @@ class ChannelWorker(threading.Thread):
                             frame_bgra, fw_cur, fh_cur
                         )
 
+                    # This frame's surviving line reads, collected BEFORE any of them is dispatched
+                    # to the event tracker. Collecting first is what makes a same-frame comparison
+                    # possible at all -- previously each line was tracked the moment it was read, so
+                    # two rows of one event were never in scope together (bead 6ph). Each entry is
+                    # (line_idx, region_top, text, saving_img, crop_filename); every `continue` below
+                    # simply means the line contributes nothing here, exactly as it contributed
+                    # nothing before.
+                    frame_lines = []
+
                     for line_idx, line_crop in enumerate(killfeed_lines if new_regions else []):
                         l = line_crop["left"]
                         t = line_crop["top"]
@@ -1565,9 +1575,34 @@ class ChannelWorker(threading.Thread):
                             if res:
                                 crop_filename = res
 
+                        frame_lines.append((line_idx, t, text, saving_img, crop_filename))
+
+                    # --- Same-frame kill/knock pairing (bead 6ph, log-only until enabled) -------
+                    # Two rows of ONE event visible together are separable with no threshold: the
+                    # killfeed lists newest first, so the upper row is the finish. Costs no OCR --
+                    # it only re-reads text this frame already produced. Wrapped defensively because
+                    # an unhandled raise here reaches the worker's outer handler and would KILL the
+                    # worker; a pairing failure must never cost capture.
+                    pair_signals = {}
+                    if PAIR_DETECT_ENABLED and len(frame_lines) >= 2:
+                        try:
+                            for pv in killfeed_pairs.find_pairs([
+                                    killfeed_pairs.LineRead(ref=li, order=top, text=txt)
+                                    for li, top, txt, _, _ in frame_lines]):
+                                pair_signals.update(pv.signals())
+                                if PAIR_VERDICT_LOG:
+                                    print(f"[Pair:{self.streamer}] sim={pv.similarity:.2f} "
+                                          f"upper->{killfeed_pairs.UPPER_ROW_IS} "
+                                          f"'{pv.upper.text[:38]}' | "
+                                          f"lower->{killfeed_pairs.LOWER_ROW_IS} "
+                                          f"'{pv.lower.text[:38]}'")
+                        except Exception as e:
+                            print(f"[{self.streamer}] pair detect failed: {type(e).__name__}: {e}")
+
+                    for line_idx, _top, text, saving_img, crop_filename in frame_lines:
                         canonical_text = find_recent_match(text, event_tracker, now)
                         event_tracker[canonical_text].append((now, text))
-                        
+
                         existing_crop, existing_fn = event_crops.get(canonical_text, (None, ""))
                         event_crops[canonical_text] = (saving_img, crop_filename or existing_fn)
 

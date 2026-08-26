@@ -367,6 +367,19 @@ ICON_KILL_MIN_RUN   = 3      # contiguous kill-icon reads required to call a mer
 ICON_KILL_MIN_FRAC  = 0.50   # kill-icon reads as a fraction of the merged line's marker-reads
 ICON_VOTE_LOG       = True   # instrument: log per-flushed-track icon tallies (safe with vote off)
 STICKY_CHAIN_MERGE_TYPES = False  # Layer 2: key db_log sticky chain by name-pair, not event_type
+
+# ---- Same-frame kill/knock pair detection (killfeed_pairs.py, bead 6ph) ----------------------
+# When a KNOCK row and its later FINISH row for one attacker+victim are BOTH on screen in the same
+# frame, they can be told apart with no threshold at all: the killfeed lists newest first, so the
+# upper row is the kill. Every previous fix here failed because a threshold learned on one stream
+# does not transfer (absolute gap 61%, per-stream Otsu 60%, even a cheating per-stream oracle 67%,
+# all against a 52% baseline). Comparing two rows of ONE frame holds resolution, bitrate, UI scale
+# and weapon width constant by construction, so the comparison is relative and needs no tuning.
+#
+# Same log-then-enable staging as the icon vote above: measure first, flip last.
+PAIR_DETECT_ENABLED  = True   # run the detector (inert while PAIR_VERDICT_ENABLED is False)
+PAIR_VERDICT_LOG     = True   # instrument: log each pair and whether it agrees with the icon label
+PAIR_VERDICT_ENABLED = False  # APPLY the verdict to event_type -- flip only after measurement
 # Stem-aware multikill guard: when sticky suppression would drop an ELO row, KEEP it if its victim
 # shares a kept victim's alpha-stem but has clearly different digits (a default-name multikill like
 # gibraltar2127 vs gibraltar1619 -- one attacker beaming two different default-named players fast).
