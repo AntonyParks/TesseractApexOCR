@@ -380,6 +380,15 @@ STICKY_CHAIN_MERGE_TYPES = False  # Layer 2: key db_log sticky chain by name-pai
 PAIR_DETECT_ENABLED  = True   # run the detector (inert while PAIR_VERDICT_ENABLED is False)
 PAIR_VERDICT_LOG     = True   # instrument: log each pair and whether it agrees with the icon label
 PAIR_VERDICT_ENABLED = False  # APPLY the verdict to event_type -- flip only after measurement
+
+# Two killfeed lines detected in ONE frame are two different events and must never share a track.
+# find_recent_match keys the tracker on text alone, so a knock and its own finish -- which read
+# near-identically, differing only by the icon marker -- silently collapse into one event. The
+# marker check at ocr.py:481 is a partial guard, but it leans on the very icon signal measured to
+# flip on 74% of lines, so it fails often and in both directions (it also SPLITS one physical row
+# into two tracks when the marker flickers). Separate kill switch from PAIR_VERDICT_ENABLED because
+# this changes track IDENTITY (and so read_count and dedup), not classification.
+SAME_FRAME_MERGE_GUARD = False
 # Stem-aware multikill guard: when sticky suppression would drop an ELO row, KEEP it if its victim
 # shares a kept victim's alpha-stem but has clearly different digits (a default-name multikill like
 # gibraltar2127 vs gibraltar1619 -- one attacker beaming two different default-named players fast).

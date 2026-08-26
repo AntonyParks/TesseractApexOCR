@@ -458,13 +458,26 @@ def _apply_icon_decision(text: str, decision: str) -> str:
     return out
 
 
-def find_recent_match(text: str, event_tracker: dict, now: float, threshold: float = 0.75) -> str:
+def best_recent_match(text: str, event_tracker: dict, now: float, threshold: float = 0.75,
+                      exclude=None):
+    """(canonical_text, ratio) of the best live track this read could join, or (None, 0.0).
+
+    `exclude` is a set of track keys already claimed by ANOTHER line of the SAME frame. Two lines
+    detected in one frame are by definition two different events -- most often a knock and its own
+    finish, which read near-identically -- so they must never collapse into one track (bead 6ph).
+    Returning the ratio lets the caller assign frame-wide by descending confidence instead of by
+    dispatch order, which matters: lines are dispatched top-to-bottom, and the upper row is the
+    NEWER one, so first-come assignment lets a just-appeared finish steal the track its own knock
+    has been feeding for seconds.
+    """
     best_match = None
     best_ratio = 0
     text_marker = _gap_marker_class(text)
     cmp_text = _neutralize_marker(text).lower() if ICON_VOTE_ENABLED else text.lower()
     for canonical_text, variants in event_tracker.items():
         if not variants:
+            continue
+        if exclude and canonical_text in exclude:
             continue
         last_seen = max(v[0] for v in variants)
         if now - last_seen > EVENT_WINDOW:
@@ -484,6 +497,12 @@ def find_recent_match(text: str, event_tracker: dict, now: float, threshold: flo
         if ratio > best_ratio and ratio >= threshold:
             best_ratio = ratio
             best_match = canonical_text
+    return best_match, best_ratio
+
+
+def find_recent_match(text: str, event_tracker: dict, now: float, threshold: float = 0.75) -> str:
+    """Canonical key this read should join, or the read itself when it opens a new track."""
+    best_match, _ = best_recent_match(text, event_tracker, now, threshold)
     return best_match if best_match else text
 
 
@@ -1610,8 +1629,38 @@ class ChannelWorker(threading.Thread):
                         except Exception as e:
                             print(f"[{self.streamer}] pair detect failed: {type(e).__name__}: {e}")
 
+                    # Assign this frame's reads to tracks by DESCENDING match confidence rather than
+                    # by dispatch order, claiming each track at most once (bead 6ph). Two lines in
+                    # one frame are two different events -- typically a knock and its own finish,
+                    # which read near-identically -- and dispatch is top-to-bottom, so first-come
+                    # assignment lets the upper (newer) finish steal the track its own knock has
+                    # been feeding. Same asymptotic cost: find_recent_match already scanned every
+                    # live track per line; this just collects the scores instead of discarding them.
+                    _assign = {}
+                    if SAME_FRAME_MERGE_GUARD and len(frame_lines) >= 2:
+                        _cands = []
+                        for _li, _tp, _tx, _si, _cf in frame_lines:
+                            _k, _r = best_recent_match(_tx, event_tracker, now)
+                            if _k is not None:
+                                _cands.append((_r, _li, _k))
+                        _claimed = set()
+                        for _r, _li, _k in sorted(_cands, key=lambda c: -c[0]):
+                            if _li in _assign or _k in _claimed:
+                                continue
+                            _assign[_li] = _k
+                            _claimed.add(_k)
+                        # Every line must be resolved HERE. A line whose best track was claimed by a
+                        # higher-scoring line does NOT fall back to find_recent_match -- that would
+                        # rediscover the very track just claimed and undo the guard. It opens its own
+                        # track instead, which is correct: it is a different event.
+                        for _li, _tp, _tx, _si, _cf in frame_lines:
+                            if _li not in _assign:
+                                _assign[_li] = _tx
+
                     for line_idx, _top, text, saving_img, crop_filename in frame_lines:
-                        canonical_text = find_recent_match(text, event_tracker, now)
+                        canonical_text = _assign.get(line_idx)
+                        if canonical_text is None:
+                            canonical_text = find_recent_match(text, event_tracker, now)
                         event_tracker[canonical_text].append((now, text))
 
                         existing_crop, existing_fn = event_crops.get(canonical_text, (None, ""))

@@ -54,7 +54,7 @@ def load_reads(path):
     return rows
 
 
-def replay(reads, collect_frames: bool):
+def replay(reads, collect_frames: bool, merge_guard: bool = False):
     """Drive the real tracker. collect_frames=False reproduces today's per-line dispatch;
     True reproduces the planned collect-then-dispatch, so the two can be diffed."""
     event_tracker = defaultdict(list)
@@ -82,10 +82,27 @@ def replay(reads, collect_frames: bool):
 
     for now in sorted(by_frame):
         frame = sorted(by_frame[now], key=lambda r: r.get("ri", 0))
-        if collect_frames:
-            batch = [(r.get("text") or "", r.get("crop") or "") for r in frame]
-            for text, crop in batch:
-                dispatch(now, text, crop)
+        if merge_guard and len(frame) >= 2:
+            # Mirror of production: assign by DESCENDING match confidence, one track per line, and
+            # any line whose best track was taken opens its own rather than falling back (which
+            # would rediscover the claimed track and undo the guard).
+            cands = []
+            for i, r in enumerate(frame):
+                k, ratio = ocr.best_recent_match(r.get("text") or "", event_tracker, now)
+                if k is not None:
+                    cands.append((ratio, i, k))
+            assign, claimed = {}, set()
+            for ratio, i, k in sorted(cands, key=lambda c: -c[0]):
+                if i in assign or k in claimed:
+                    continue
+                assign[i] = k
+                claimed.add(k)
+            for i, r in enumerate(frame):
+                text = r.get("text") or ""
+                key = assign.get(i, text)
+                event_tracker[key].append((now, text))
+                prev = event_crops.get(key, (None, ""))
+                event_crops[key] = (None, (r.get("crop") or "") or prev[1])
         else:
             for r in frame:
                 dispatch(now, r.get("text") or "", r.get("crop") or "")
@@ -102,10 +119,13 @@ def main():
     ap.add_argument("--compare", help="diff against a previously written snapshot")
     ap.add_argument("--collect-frames", action="store_true",
                     help="use the planned collect-then-dispatch order instead of per-line")
+    ap.add_argument("--merge-guard", action="store_true",
+                    help="model SAME_FRAME_MERGE_GUARD: two lines of one frame never share a track")
     args = ap.parse_args()
 
     reads = load_reads(args.reads)
-    emitted = replay(reads, collect_frames=args.collect_frames)
+    emitted = replay(reads, collect_frames=args.collect_frames,
+                     merge_guard=args.merge_guard)
     print(f"reads replayed : {len(reads)}")
     print(f"tracks flushed : {len(emitted)}")
     print(f"total read_count: {sum(e['read_count'] for e in emitted)}")
