@@ -214,6 +214,11 @@ CREATE TABLE IF NOT EXISTS events (
     -- value flags a shaky one-off read; a high value a long-lived or sticky line.
     icon_vote        TEXT    NOT NULL DEFAULT '',
     read_count       INTEGER NOT NULL DEFAULT 1,
+    -- Same-frame pair verdict (killfeed_pairs, bead 6ph): 'Kill'/'Knock' when this line was seen
+    -- alongside the other row of its own event in one frame, '' otherwise. Recorded even while
+    -- PAIR_VERDICT_ENABLED is False so its agreement with event_type can be measured before it is
+    -- ever allowed to decide one.
+    pair_verdict     TEXT    NOT NULL DEFAULT '',
     created_at       INTEGER DEFAULT (strftime('%s','now'))
 );
 
@@ -264,9 +269,9 @@ _INSERT = """
 INSERT INTO events
     (streamer, timestamp, raw_text, canonical, event_type,
      attacker, victim, attacker_conf, victim_conf,
-     source, gemini_corrected, crop_filename, icon_vote, read_count)
+     source, gemini_corrected, crop_filename, icon_vote, read_count, pair_verdict)
 VALUES
-    (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 """
 
 
@@ -278,6 +283,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE events ADD COLUMN icon_vote TEXT NOT NULL DEFAULT ''")
     if "read_count" not in cols:
         conn.execute("ALTER TABLE events ADD COLUMN read_count INTEGER NOT NULL DEFAULT 1")
+    if "pair_verdict" not in cols:
+        conn.execute("ALTER TABLE events ADD COLUMN pair_verdict TEXT NOT NULL DEFAULT ''")
     # match_boundaries.placement (bead: observed placement) -- table predates the column on live DBs.
     mb = {r[1] for r in conn.execute("PRAGMA table_info(match_boundaries)")}
     if mb and "placement" not in mb:
@@ -397,6 +404,7 @@ def insert_event(
     crop_filename: str = "",
     icon_vote: str = "",
     read_count: int = 1,
+    pair_verdict: str = "",
     db_path: Optional[Path] = None,
 ) -> int:
     """Thread-safe insert. Returns the new row id (or the existing row's id if this is a
@@ -425,6 +433,13 @@ def insert_event(
             if existing:
                 # Suppressed as an exact-dedup re-emission: fold this emission's OCR reads onto
                 # the kept row so read_count stays a true reads-absorbed total.
+                # Fold the pair verdict onto the kept row too. These suppression paths return
+                # early, so a verdict arriving on a re-emission would otherwise be lost -- and the
+                # re-emission is often the read that finally saw both rows of the event together.
+                if pair_verdict:
+                    conn.execute("UPDATE events SET pair_verdict = ? "
+                                 "WHERE id = ? AND pair_verdict = ''",
+                                 (pair_verdict, existing["id"]))
                 conn.execute("UPDATE events SET read_count = read_count + ? WHERE id = ?",
                              (read_count, existing["id"]))
                 conn.commit()
@@ -494,6 +509,13 @@ def insert_event(
             if suppress and match["id"] is not None:
                 # Suppressed as a sticky-line re-emission: fold this emission's OCR reads onto the
                 # kept row so read_count accumulates across the line's full on-screen lifetime.
+                # Fold the pair verdict onto the kept row too. These suppression paths return
+                # early, so a verdict arriving on a re-emission would otherwise be lost -- and the
+                # re-emission is often the read that finally saw both rows of the event together.
+                if pair_verdict:
+                    conn.execute("UPDATE events SET pair_verdict = ? "
+                                 "WHERE id = ? AND pair_verdict = ''",
+                                 (pair_verdict, match["id"]))
                 conn.execute("UPDATE events SET read_count = read_count + ? WHERE id = ?",
                              (read_count, match["id"]))
                 conn.commit()
@@ -506,7 +528,7 @@ def insert_event(
         cursor = conn.execute(_INSERT, (
             streamer, timestamp, raw_text, canonical, event_type,
             attacker, victim, attacker_conf, victim_conf,
-            source, gemini_corrected, crop_filename, icon_vote, read_count
+            source, gemini_corrected, crop_filename, icon_vote, read_count, pair_verdict
         ))
         conn.commit()
         if active_cluster is not None:

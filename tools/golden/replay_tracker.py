@@ -63,7 +63,9 @@ def replay(reads, collect_frames: bool):
 
     def flush(now):
         for tup in ocr.flush_old_events(event_tracker, now, event_crops, "golden"):
-            last_seen, best_text, _crop, crop_filename, icon_vote, read_count = tup
+            # 7th element is the pair-evidence list (bead 6ph); the snapshot records only its
+            # presence, since Signal objects are not JSON and the baseline must stay diffable.
+            last_seen, best_text, _crop, crop_filename, icon_vote, read_count = tup[:6]
             emitted.append({"t": round(last_seen, 2), "text": best_text,
                             "icon_vote": icon_vote, "read_count": read_count,
                             "crop": crop_filename})

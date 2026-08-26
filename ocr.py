@@ -558,7 +558,7 @@ def pick_best_variant(variants):
     return normalized if normalized else consensus
 
 
-def flush_old_events(event_tracker, now, event_crops=None, streamer=""):
+def flush_old_events(event_tracker, now, event_crops=None, streamer="", event_evidence=None):
     to_write = []
     to_delete = []
     for canonical_text, variants in event_tracker.items():
@@ -591,12 +591,17 @@ def flush_old_events(event_tracker, now, event_crops=None, streamer=""):
                 # len(variants) = OCR reads that merged into this event during its on-screen life;
                 # persisted as read_count so a single-read (shaky) event is distinguishable from a
                 # line seen dozens of times, and sticky re-emissions accumulate onto the kept row.
-                to_write.append((last_seen, best_text, crop, crop_filename, icon_vote, len(variants)))
+                evidence = (event_evidence or {}).get(canonical_text, [])
+                to_write.append((last_seen, best_text, crop, crop_filename, icon_vote,
+                                 len(variants), evidence))
             to_delete.append(canonical_text)
     for canonical_text in to_delete:
         del event_tracker[canonical_text]
         if event_crops is not None:
             event_crops.pop(canonical_text, None)
+        # Must pop alongside event_crops or a worker running for hours leaks one list per track.
+        if event_evidence is not None:
+            event_evidence.pop(canonical_text, None)
     return to_write
 
 
@@ -1049,6 +1054,12 @@ class ChannelWorker(threading.Thread):
         max_width_upscaled = max_width * 2
         event_tracker = defaultdict(list)
         event_crops: dict[str, np.ndarray] = {}
+        # Pair verdicts ride to the flush in a PARALLEL dict keyed the same way as event_crops --
+        # deliberately NOT by widening event_tracker's (timestamp, text) tuples. _icon_vote (`for
+        # (_, txt) in ...`) and pick_best_variant (`for timestamp, text in ...`) both unpack exactly
+        # two, and _icon_vote runs on every flush because ICON_VOTE_LOG is True, so a third element
+        # would raise ValueError on the first flushed track in every worker. (bead 6ph)
+        event_evidence: dict[str, list] = {}
         last_process    = 0.0
         _frames_active  = 0      # frames where killfeed was visible → OCR ran
         _frames_skipped = 0      # frames where killfeed was blank   → OCR skipped
@@ -1605,8 +1616,12 @@ class ChannelWorker(threading.Thread):
 
                         existing_crop, existing_fn = event_crops.get(canonical_text, (None, ""))
                         event_crops[canonical_text] = (saving_img, crop_filename or existing_fn)
+                        _sig = pair_signals.get(line_idx)
+                        if _sig is not None:
+                            event_evidence.setdefault(canonical_text, []).append(_sig)
 
-                    completed = flush_old_events(event_tracker, now, event_crops, self.streamer)
+                    completed = flush_old_events(event_tracker, now, event_crops, self.streamer,
+                                                 event_evidence)
                     if completed:
                         self._write_events(completed)
 
@@ -1860,11 +1875,31 @@ class ChannelWorker(threading.Thread):
         # themself is scored correctly by their own captured death (victim -> definitive elimination
         # order); the spectate-specific corruption is the SQUADS counter, which is gated separately.
         import db_log
-        for event_time, best_text, crop, crop_filename, icon_vote, read_count in completed_events:
+        for (event_time, best_text, crop, crop_filename, icon_vote, read_count,
+             evidence) in completed_events:
             with self.db_lock:
                 parsed = parse_killfeed_line(best_text, self.db, event_time)
             if not parsed['event_type']:
                 continue
+
+            # --- Same-frame pair verdict (bead 6ph) -----------------------------------------
+            # Applied AFTER the event_type gate above, so a line the parser rejected (self-kill,
+            # banner, invalid name) is never resurrected, and only over Kill/Knock so BleedOut,
+            # ShieldBroken and the rest are untouched. Deliberately carries an explicit
+            # "Kill"/"Knock" rather than rewriting the icon marker: _apply_icon_decision rewrites
+            # the FIRST marker while parsers types from the LAST, and the marker channel's polarity
+            # is itself under correction -- an explicit verdict survives that fix unchanged.
+            pair_verdict = ""
+            if evidence:
+                _v, _reason, _ = killfeed_pairs.resolve(evidence)
+                if _v and parsed['event_type'] in ('Kill', 'Knock'):
+                    pair_verdict = _v
+                    if PAIR_VERDICT_LOG and _v != parsed['event_type']:
+                        print(f"[Pair:{self.streamer}] '{best_text[:44]}' "
+                              f"icon={parsed['event_type']} pair={_v} ({_reason})"
+                              + ("" if PAIR_VERDICT_ENABLED else " (log-only)"))
+                    if PAIR_VERDICT_ENABLED:
+                        parsed['event_type'] = _v
             self._last_event_ts = time.time()   # productivity signal: the top-N refresh won't evict
                                                 # a worker that is actively producing killfeed rows
 
@@ -1903,6 +1938,7 @@ class ChannelWorker(threading.Thread):
                     crop_filename=crop_filename,
                     icon_vote=icon_vote,
                     read_count=read_count,
+                    pair_verdict=pair_verdict,
                 )
             except Exception as e:
                 print(f"[{self.streamer}] DB write error: {e}")
