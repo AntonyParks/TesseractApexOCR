@@ -388,7 +388,16 @@ PAIR_VERDICT_ENABLED = False  # APPLY the verdict to event_type -- flip only aft
 # flip on 74% of lines, so it fails often and in both directions (it also SPLITS one physical row
 # into two tracks when the marker flickers). Separate kill switch from PAIR_VERDICT_ENABLED because
 # this changes track IDENTITY (and so read_count and dedup), not classification.
-SAME_FRAME_MERGE_GUARD = False
+#
+# ENABLED 2026-08-26. Turning this on is a PREREQUISITE for measuring the pair verdict at all, not a
+# follow-up: with it off, two same-frame rows whose markers agree merge into one track, both of the
+# pair's signals land on that single track, killfeed_pairs.resolve sees Kill and Knock together and
+# abstains -- so the only pairs that ever reach the DB are the marker-DIFFERING ones, which disagree
+# with the icon by construction. That made the first agreement reading (0 of 45) structurally
+# guaranteed rather than evidence. Blast radius measured on the golden game: 281 tracks -> 294 with
+# all 1110 reads still accounted for; of 19 new tracks 15 are ShieldBroken banners, 3 are real
+# killfeed lines previously absorbed into a neighbour's track (the bug), 1 other.
+SAME_FRAME_MERGE_GUARD = True
 # Stem-aware multikill guard: when sticky suppression would drop an ELO row, KEEP it if its victim
 # shares a kept victim's alpha-stem but has clearly different digits (a default-name multikill like
 # gibraltar2127 vs gibraltar1619 -- one attacker beaming two different default-named players fast).
