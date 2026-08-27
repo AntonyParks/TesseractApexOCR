@@ -929,3 +929,18 @@ WORKER_STALL_RESTART_SECONDS = 120  # Force-restart a worker that is attached to
                                     # whereas _last_event_ts would make a kill-free game look dead.
                                     # At 2fps this is ~240 missed frames, far beyond any normal hiccup.
                                     # Set 0 to disable.
+
+# ---- Frame-loop phase timing (bead: 2.5%-of-supply throughput) --------------------------------
+# The capture path had NO timing of any kind, so a measured ~40x frame-throughput deficit (median 3
+# frames processed per 60s against a 120-frame ffmpeg supply) could not be localised. This logs a
+# per-phase breakdown on the existing 60s Frame-stats line.
+#
+# The load-bearing phase is `demux` -- time BLOCKED in next(container.demux()) waiting for bytes.
+# Dominant demux means we are frame-STARVED and the cause is upstream of Python (ffmpeg fully
+# decodes a 1080p60 source before decimating to STREAM_DECODE_FPS, six copies concurrently); time in
+# detect/ndarray/ocr means we are COMPUTE-bound and the cause is ours. `accounted` vs wall exposes
+# any phase this instrumentation forgot.
+#
+# Accumulation is unconditional (a few perf_counter calls per frame); only the PRINT is gated, so
+# turning this off never changes control flow.
+PHASE_TIMING_LOG = True

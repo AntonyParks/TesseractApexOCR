@@ -833,6 +833,10 @@ class ChannelWorker(threading.Thread):
         # finishing kill, tightening the decrement<->elim correlation window. Killfeed OCR already runs
         # ~2x/s/stream, so one extra squads read per kill-cluster is marginal cost.
         self._squads_read_asap: bool = False
+        # Completed events killed by the parse gate in _write_events. An INSTANCE counter because
+        # that gate is in another method; run()'s stats print drains it. Previously the single
+        # largest identified per-event loss with no counter anywhere.
+        self._dropped_parse: int = 0
         self._squads_lowres_logged: bool = False   # one-time notice when a sub-900p stream is skipped
         # Observed match-boundary detection (bead 0ef). When read_squads_left returns None (between
         # matches) we run detect_game_state on the same frame to catch the pre-drop 'begin' screen,
@@ -1157,18 +1161,44 @@ class ChannelWorker(threading.Thread):
         _frames_skipped = 0      # frames where killfeed was blank   → OCR skipped
         _last_stats_ts  = time.time()
         _STATS_INTERVAL = 60     # seconds between stats log lines
+        # Per-phase wall time inside the frame loop (bead: 2.5%-of-supply throughput). There is no
+        # timing anywhere else in the capture path, so the loop's 40x deficit could not be localised.
+        # The load-bearing phase is `demux`: time BLOCKED waiting for bytes means we are
+        # frame-STARVED and the cause is upstream (ffmpeg fully decodes 1080p60 before decimating to
+        # STREAM_DECODE_FPS, six copies at once); time in detect/ndarray/ocr means we are
+        # COMPUTE-bound and the cause is ours. Everything else here exists to answer that.
+        _phase   = defaultdict(float)   # phase -> seconds accumulated this interval
+        _phase_n = defaultdict(int)     # phase -> times entered
+        _dropped_noise = 0   # lines killed by looks_like_noise (also absorbs total OCR failure:
+                             # ocr_with_easyocr returns "" -> len 0 < MIN_TEXT_LENGTH)
+        _dropped_parse = 0   # completed events killed by the parse gate in _write_events
         _zh_active = _zh_skipped = 0   # zone-health rolling window (accumulates across stats
                                        # intervals; reset on each health evaluation)
 
         # Phase 2: OCR loop — continues on the same container
         try:
-            for packet in container.demux(video=0):
+            _demux_it = container.demux(video=0)
+            while True:
                 if self._stop.is_set():
                     break
+                # THE DISCRIMINATOR. next() blocks until ffmpeg hands over a packet, so this is
+                # exactly "time spent waiting for frames" as opposed to "time spent working".
+                _t0 = time.perf_counter()
+                try:
+                    packet = next(_demux_it)
+                except StopIteration:
+                    break
+                finally:
+                    _phase['demux'] += time.perf_counter() - _t0
+                    _phase_n['demux'] += 1
+                _t0 = time.perf_counter()
                 try:
                     frames = packet.decode()
                 except Exception:
                     continue
+                finally:
+                    _phase['decode'] += time.perf_counter() - _t0
+                    _phase_n['decode'] += 1
 
                 for frame in frames:
                     if self._stop.is_set():
@@ -1205,7 +1235,10 @@ class ChannelWorker(threading.Thread):
                                   f"[decr-coverage {cov}]")
                         self._pending_placements = _still
 
+                    _t0 = time.perf_counter()
                     frame_bgra = frame.to_ndarray(format='bgra')
+                    _phase['ndarray'] += time.perf_counter() - _t0
+                    _phase_n['ndarray'] += 1
                     fh_cur, fw_cur = frame_bgra.shape[:2]
 
                     if SAVE_BOUNDARY_FRAMES and now - self._last_boundary_capture >= BOUNDARY_FRAME_INTERVAL_SECONDS:
@@ -1234,7 +1267,10 @@ class ChannelWorker(threading.Thread):
                     # death-spectate (squads counter readable), which is exactly when the squads-gated
                     # begin/end path is skipped. Self-throttled to GAME_STATE_END_INTERVAL_SECONDS.
                     if GAME_STATE_TRACK_ENABLED and fh_cur >= GAME_STATE_MIN_FRAME_HEIGHT:
+                        _t0 = time.perf_counter()
                         self._check_end_screen(frame_bgra, now)
+                        _phase['endscreen'] += time.perf_counter() - _t0
+                        _phase_n['endscreen'] += 1
                         # CHAMPION victory banner (2026-08-10): the winner's screen shows a huge
                         # red CHAMPION strip for ~5-10s at the winning kill -- BEFORE the RP
                         # summary streamers skip in seconds. Only checked while the endgame
@@ -1294,10 +1330,13 @@ class ChannelWorker(threading.Thread):
                         self._last_squads_read = now
                         _evt_read = self._squads_read_asap
                         self._squads_read_asap = False
+                        _t0 = time.perf_counter()
                         sq, pl, _raw = read_squads_left(
                             frame_bgra,
                             lambda reg: ocr_with_easyocr(preprocess_for_easyocr(reg)[0]),
                         )
+                        _phase['squads'] += time.perf_counter() - _t0
+                        _phase_n['squads'] += 1
                         if os.environ.get("SQUADS_DEBUG"):
                             print(f"[SqDbg:{self.streamer}] t={now:.1f} sq={sq} pl={pl} "
                                   f"cur={self._squads_left} pend={self._squads_pending} "
@@ -1425,7 +1464,10 @@ class ChannelWorker(threading.Thread):
                         elif GAME_STATE_TRACK_ENABLED:
                             # squads HUD absent -> BETWEEN matches (for a >=900p stream). Look for the
                             # pre-drop 'begin' screen (see _process_game_state; self-gated to ~30s).
+                            _t0g = time.perf_counter()
                             self._process_game_state(frame_bgra, now)
+                            _phase['gamestate'] += time.perf_counter() - _t0g
+                            _phase_n['gamestate'] += 1
                     elif (GAME_STATE_TRACK_ENABLED and _squads_lowres
                           and fh_cur >= GAME_STATE_MIN_FRAME_HEIGHT):
                         # Sub-900p widening (bead 0ef): the squads COUNTER is unreadable here so the
@@ -1436,12 +1478,15 @@ class ChannelWorker(threading.Thread):
                         self._process_game_state(frame_bgra, now)
 
                     # Re-detect killfeed position on this frame
+                    _t0 = time.perf_counter()
                     new_regions = detect_killfeed_from_frame(
                         frame_bgra, fw_cur, fh_cur,
                         content_x0=self._content_x0,
                         content_x1=self._content_x1,
                         search_zone=self._active_search_zone(),
                     )
+                    _phase['detect'] += time.perf_counter() - _t0
+                    _phase_n['detect'] += 1
                     if not new_regions:
                         # Killfeed region is blank — nothing to OCR this frame
                         _frames_skipped += 1
@@ -1633,7 +1678,10 @@ class ChannelWorker(threading.Thread):
                             # img = original color crop; enables red-glyph knock/kill
                             # classification of icon gaps (see detect_kill_skull -- the
                             # glyph marks a KNOCK, polarity corrected 2026-08-27).
+                            _t0 = time.perf_counter()
                             text = ocr_with_easyocr(saving_img, color_img=img)
+                            _phase['ocr'] += time.perf_counter() - _t0
+                            _phase_n['ocr'] += 1
                         elif USE_TROCR:
                             try:
                                 from trocr_inference import ocr_with_trocr
@@ -1649,6 +1697,7 @@ class ChannelWorker(threading.Thread):
                             text = ocr_with_positions(processed, TESSERACT_CONFIG)
 
                         if looks_like_noise(text):
+                            _dropped_noise += 1
                             if SAVE_NOISE_CROPS and is_ranked:
                                 self.noise_crop_saver.maybe_save(saving_img, line_idx, now)
                             continue
@@ -1754,7 +1803,10 @@ class ChannelWorker(threading.Thread):
                     completed = flush_old_events(event_tracker, now, event_crops, self.streamer,
                                                  event_evidence, event_pos)
                     if completed:
+                        _t0 = time.perf_counter()
                         self._write_events(completed)
+                        _phase['write'] += time.perf_counter() - _t0
+                        _phase_n['write'] += 1
 
                     if now - _last_stats_ts >= _STATS_INTERVAL:
                         total = _frames_active + _frames_skipped
@@ -1762,6 +1814,18 @@ class ChannelWorker(threading.Thread):
                         print(f"[{self.streamer}] Frame stats: "
                               f"{_frames_active} active, {_frames_skipped} skipped "
                               f"({pct}% blank)")
+                        if PHASE_TIMING_LOG:
+                            _wall = now - _last_stats_ts
+                            _acct = sum(_phase.values())
+                            _parts = " ".join(
+                                f"{k} {_phase[k]:.1f}s/{_phase_n[k]}"
+                                for k in sorted(_phase, key=lambda k: -_phase[k]) if _phase[k] >= 0.05)
+                            _dp = self._dropped_parse
+                            self._dropped_parse = 0
+                            print(f"[{self.streamer}] Phase {_wall:.0f}s wall | {_parts} | "
+                                  f"accounted {_acct:.1f}s "
+                                  f"({int(100 * _acct / _wall) if _wall else 0}%) | "
+                                  f"dropped noise={_dropped_noise} parse={_dp}")
                         # Zone-health monitor (2026-08-09): a calibrated zone yielding ~all-blank
                         # frames while the squads HUD proves this stream is IN GAME is a zone that
                         # misses the feed (a sliver lock, or the streamer moved their layout).
@@ -1795,6 +1859,8 @@ class ChannelWorker(threading.Thread):
                                 self._last_zone_drop = now
                             _zh_active = _zh_skipped = 0
                         _frames_active = _frames_skipped = 0
+                        _phase.clear(); _phase_n.clear()
+                        _dropped_noise = 0
                         _last_stats_ts = now
 
         except Exception as e:
@@ -2011,6 +2077,11 @@ class ChannelWorker(threading.Thread):
             with self.db_lock:
                 parsed = parse_killfeed_line(best_text, self.db, event_time)
             if not parsed['event_type']:
+                # Counted, not changed (bead: throughput). Four paths reach here -- banner filter,
+                # self-kill after normalisation, name-validity rejection, and plain fall-through on a
+                # truncated line -- and each discards a completed event with its crop, read_count and
+                # evidence. run()'s stats print drains this.
+                self._dropped_parse += 1
                 continue
 
             # --- Same-frame pair verdict (bead 6ph) -----------------------------------------
