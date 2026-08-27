@@ -187,6 +187,10 @@ def main():
     parser.add_argument("--dedupe",   action="store_true",
                         help="Merge near-duplicate player names after ELO processing")
     parser.add_argument("--force-csv",action="store_true", help="Force CSV source even if DB exists")
+    parser.add_argument("--since", default=None,
+                        help='Ignore events older than this "%%Y-%%m-%%d %%H:%%M:%%S" instant. '
+                             'Defaults to config.ELO_REBUILD_SINCE (the kill/knock polarity-flip '
+                             'boundary); pass "" to rate the whole DB.')
     parser.add_argument("--no-boundaries", action="store_true",
                         help="Ignore observed game-state boundaries (match_boundaries); force pure "
                              "GAP_SECONDS segmentation. For A/B-ing the bead-0ef boundary mechanism.")
@@ -200,6 +204,10 @@ def main():
     # Reverted to the original in-place rebuild for now.
 
     # Choose data source: SQLite preferred, CSV fallback
+    # None (flag absent) -> the configured default; "" -> explicitly rate everything.
+    from config import ELO_REBUILD_SINCE
+    _since = ELO_REBUILD_SINCE if args.since is None else args.since
+
     use_db = args.db_log.exists() and not args.force_csv
 
     if args.dedupe and not use_db and not args.csv.exists():
@@ -209,9 +217,10 @@ def main():
 
     if use_db:
         print(f"Detecting matches from {args.db_log} (SQLite, gap={args.gap}s, min_kills={args.min_kills}, "
-              f"boundaries={'off' if args.no_boundaries else 'on'})...")
+              f"boundaries={'off' if args.no_boundaries else 'on'}, "
+              f"since={_since or 'ALL (no window)'})...")
         matches = detect_matches_from_db(args.db_log, gap_seconds=args.gap, min_kills=args.min_kills,
-                                         use_boundaries=not args.no_boundaries)
+                                         use_boundaries=not args.no_boundaries, since=_since)
     else:
         if not args.csv.exists():
             print(f"ERROR: Neither {args.db_log} nor {args.csv} found.")

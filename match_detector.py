@@ -430,6 +430,7 @@ def detect_matches_from_db(
     gap_seconds: int = GAP_SECONDS,
     min_kills: int = MIN_KILLS,
     use_boundaries: bool = True,
+    since: str = "",
 ) -> list[Match]:
     """Read Kill events from killfeed.db and group into match sessions.
 
@@ -439,6 +440,17 @@ def detect_matches_from_db(
     use_boundaries=True (default) segments by observed game-state boundaries from match_boundaries
     (bead 0ef) where they exist, falling back to GAP_SECONDS elsewhere. use_boundaries=False forces
     pure gap segmentation (identical to the pre-0ef behavior) -- used to A/B the boundary mechanism.
+
+    `since` ("%Y-%m-%d %H:%M:%S", empty = no filter) drops every event and boundary older than that
+    instant. It exists because killfeed.db spans the 2026-08-27 kill/knock POLARITY FLIP: rows
+    written before it used the inverted mapping, so their 'Kill' rows are mostly knocks and their
+    real kills are filed as 'Knock' and never rated. Re-labelling history from raw_text is
+    deterministic BUT cannot undo suppression that already ran under the old labels -- db_log caps
+    sticky chains at 2 rows for Kill/BleedOut and 8 for everything else, so pre-flip kills were
+    collected under the lenient cap and re-labelling them inflates the Kill population by ~8.9%
+    (measured: 2,159 chains over cap, 3,388 excess rows). Cutting the window instead gives a
+    single-polarity, correctly-suppressed corpus at the cost of discarding history. See
+    config.ELO_REBUILD_SINCE.
     """
     if not db_path.exists():
         return []
@@ -459,6 +471,8 @@ def detect_matches_from_db(
         if _bo_require_atk else
         "event_type = 'BleedOut' AND victim IS NOT NULL AND TRIM(victim) != ''"
     )
+    _since_sql = " AND timestamp >= ?" if since else ""
+    _since_arg = (since,) if since else ()
     rows = conn.execute(
         f"""
         SELECT id, streamer, timestamp, attacker, victim, attacker_conf, victim_conf, crop_filename,
@@ -466,9 +480,9 @@ def detect_matches_from_db(
         FROM events
         WHERE ((event_type = 'Kill' AND victim IS NOT NULL AND TRIM(victim) != '')
                OR ({_bo_clause}))
-          AND source IN ('trocr', 'easyocr')
+          AND source IN ('trocr', 'easyocr'){_since_sql}
         ORDER BY timestamp ASC
-        """
+        """, _since_arg
     ).fetchall()
 
     # Cross-TYPE duplicate collapse (2026-08-21): a 'Kill' line (skull icon) and a 'BleedOut'
@@ -522,16 +536,16 @@ def detect_matches_from_db(
     # knocks and unverified kills render identically on every stream watching the lobby,
     # and are far more numerous than confirmed finishes.
     fp_rows = conn.execute(
-        """
+        f"""
         SELECT streamer, timestamp, attacker, victim
         FROM events
         WHERE event_type IN ('Knock', 'KillUnverified')
           AND attacker != '' AND victim != ''
-          AND source IN ('trocr', 'easyocr')
+          AND source IN ('trocr', 'easyocr'){_since_sql}
         ORDER BY timestamp ASC
-        """
+        """, _since_arg
     ).fetchall()
-    boundaries = _load_boundaries(conn) if use_boundaries else None
+    boundaries = _load_boundaries(conn, since) if use_boundaries else None
     conn.close()
 
     by_streamer: dict[str, list[tuple[datetime, dict]]] = {}
@@ -575,7 +589,7 @@ def detect_matches_from_db(
     return _build_matches(by_streamer, gap_seconds, min_kills, boundaries=boundaries)
 
 
-def _load_boundaries(conn: sqlite3.Connection) -> dict:
+def _load_boundaries(conn: sqlite3.Connection, since: str = "") -> dict:
     """Read observed game-state signals from match_boundaries (bead 0ef, C5).
 
     Returns {streamer: {'cuts': [datetime], 'rt': [datetime], 'rv': [int|None],
@@ -590,13 +604,19 @@ def _load_boundaries(conn: sqlite3.Connection) -> dict:
       spect  = spectate heartbeat times: the stream was dead-spectating its own lobby = still
                inside ONE game (supports stitching/bridging a kill lull).
     Table absent (pre-0ef DB) -> {} so the caller falls back to pure GAP_SECONDS.
+
+    `since` must match the event filter in detect_matches_from_db: a boundary older than the first
+    event would cut a window it cannot see into, producing empty leading fragments.
     """
     out: dict = {}
     try:
         rows = conn.execute(
             "SELECT streamer, timestamp, kind, squads_after, placement FROM match_boundaries "
             "WHERE kind IN ('game_begin', 'lobby', 'squads_read', 'squad_wipe', "
-            "               'squads_reset', 'spectate', 'game_end') ORDER BY timestamp ASC"
+            "               'squads_reset', 'spectate', 'game_end')"
+            + (" AND timestamp >= ?" if since else "")
+            + " ORDER BY timestamp ASC",
+            (since,) if since else ()
         ).fetchall()
     except sqlite3.OperationalError:
         return out

@@ -428,6 +428,27 @@ LINE_POSITION_TRACK = True   # carry per-track position + first-seen to the flus
 LINE_POSITION_LOG   = True   # ANOMALY-ONLY: log merged tracks (top_min < top_first). Gated like the
                              # icon-vote log so it costs a few lines per worker-hour, not per flush.
 
+# ---- ELO rebuild window (bead 6ph) -----------------------------------------------------------
+# killfeed.db spans the 2026-08-27 kill/knock POLARITY FLIP. Rows written before it used the
+# inverted mapping: their 'Kill' rows are predominantly KNOCKS (on the provable subset ~63% of
+# knocks were typed Kill) and their real kills sit in 'Knock', which never reaches ELO. Rating the
+# whole DB therefore rates a corpus built largely on knocks.
+#
+# Re-labelling history from raw_text IS deterministic -- 100% of pre-flip rows still carry their
+# marker token -- but it cannot undo suppression that already ran under the old labels: db_log caps
+# sticky chains at STICKY_ELO_CHAIN_MAX_ROWS=2 for Kill/BleedOut and STICKY_CHAIN_HARD_CAP=8 for
+# everything else, so pre-flip real kills were collected under the LENIENT cap. Re-labelling them
+# would admit rows the strict cap would have suppressed: measured 2,159 same-pair chains over cap
+# carrying 3,388 excess rows, a ~8.9% inflation of the Kill population. Suppressed rows were never
+# written, so no offline pass can reconstruct them.
+#
+# So the window is cut instead: a single-polarity, correctly-suppressed corpus, at the cost of
+# discarding history. Per the standing preference -- fix forward, delete old data once the new
+# collection is trusted -- the old rows are to be purged later rather than re-labelled.
+#
+# Set to "" to rate the entire DB again (the pre-2026-08-27 behaviour).
+ELO_REBUILD_SINCE = "2026-08-27 00:17:47"   # the flip boundary; commit e5298f5
+
 SAVE_INTERVAL = 30  # Save database every 30 seconds
 STREAMER_CHECK_INTERVAL = 60  # Check streamer name every 60 seconds
 
