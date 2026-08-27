@@ -111,13 +111,24 @@ def preprocess_for_easyocr(img, stretch_x: float = 1.0, stretch_y: float = 1.0):
 
 
 def detect_kill_skull(color_img, x0: int, x1: int) -> bool:
-    """Check an icon-gap region of the ORIGINAL color crop for the red elimination skull.
+    """Check an icon-gap region of the ORIGINAL color crop for the small red glyph.
 
-    The Apex killfeed marks an actual elimination with a small pure-red skull glyph next to
-    the victim's name; knockdown lines show only the weapon icon. Two look-alikes must be
-    rejected: the orange circular kill-leader badge (mostly-orange disc whose dark-red rim
-    can cross into a red mask; appears on both knocks and kills, means nothing about the
-    kill) and saturated game-world background bleeding through the semi-transparent strip.
+    POLARITY CORRECTED 2026-08-27 (commit a8b8fca): that glyph marks a KNOCK, not an
+    elimination. It is the red down-arrow; there is no skull. The function name, and the
+    <KILL_ICON> token it drives, are HISTORICAL and deliberately kept -- renaming would
+    touch live OCR output, committed golden JSONL, crops/, and months of events.raw_text.
+    Read a True return as "this line is a KNOCK". See config.KNOCK_KILL_DISTINCTION for the
+    proof (782 proven knocks, 63.3% vs a 33.1% base rate, matched control at 29.5%).
+
+    Two look-alikes must be rejected: the orange circular kill-leader badge (mostly-orange
+    disc whose dark-red rim can cross into a red mask; appears on both line types and means
+    nothing) and saturated game-world background bleeding through the semi-transparent strip.
+
+    !! FAIL-SAFE NOW POINTS THE OTHER WAY. Every bail-out below returns False = "no glyph",
+    which after the polarity correction means KILL -- and Kill feeds ELO. Under the old
+    reading a miss produced a harmless Knock; now a miss manufactures a phantom elimination.
+    The thresholds were calibrated under the old assumption and are NOT retuned here; the
+    pair / line-identity evidence (bead 6ph) is the intended fix, not a threshold change.
 
     Args:
         color_img: original (un-preprocessed) BGR/BGRA crop of the killfeed line.
@@ -139,8 +150,9 @@ def detect_kill_skull(color_img, x0: int, x1: int) -> bool:
           cv2.inRange(hsv, (171, 120, 80), (180, 255, 255))
     orange = cv2.inRange(hsv, (10, 100, 80), (26, 255, 255))
     # A transient red flash behind the translucent strip (damage flash, red banner) floods
-    # the whole gap red and makes the skull unrecoverable by color in THIS frame. Bail out
-    # (treat as knock for this read): the same line is OCR'd many times over its ~10s
+    # the whole gap red and makes the glyph unrecoverable by color in THIS frame. Bail out
+    # (post-correction this reads as KILL for this read, and Kill feeds ELO -- see the
+    # fail-safe note in the docstring): the same line is OCR'd many times over its ~10s
     # visibility and the event tracker votes across reads, so unflashed frames decide.
     if cv2.countNonZero(red) > 0.45 * red.size:
         return False
@@ -316,10 +328,11 @@ def ocr_with_easyocr(processed_img, color_img=None):
     Args:
         processed_img: Preprocessed greyscale image (already inverted / padded).
         color_img:     Optional ORIGINAL color crop the processed image was derived from.
-                       When provided, each icon gap is checked for the red elimination
-                       skull (see detect_kill_skull) and emits <KILL_ICON> instead of
-                       <GUN_ICON> if found. Callers without color (benchmarks, evaluator)
-                       get the legacy <GUN_ICON>-only behavior.
+                       When provided, each icon gap is checked for the red glyph (see
+                       detect_kill_skull -- historical name; the glyph marks a KNOCK) and
+                       emits <KILL_ICON> instead of <GUN_ICON> if found. Callers without
+                       color (benchmarks, evaluator) get the legacy <GUN_ICON>-only
+                       behavior, i.e. every line types as Kill.
 
     Returns:
         Transcribed text string with gap markers between word bounding boxes.
@@ -412,7 +425,13 @@ def looks_like_noise(text: str) -> bool:
 # ---------------------------------------------------------------------------
 
 def _gap_marker_class(text: str):
-    """'kill' / 'gun' / None depending on which icon-gap marker the text carries."""
+    """'kill' / 'gun' / None depending on which icon-gap marker the text carries.
+
+    These are MARKER CLASSES, not event types. Since the 2026-08-27 polarity correction the
+    'kill' class means the red glyph was detected, which means the line is a KNOCK. Callers
+    that only compare two classes for equality (best_recent_match's split guard) are
+    polarity-agnostic and were not touched.
+    """
     tl = text.lower()
     if '<kill_icon>' in tl:
         return 'kill'
@@ -433,10 +452,19 @@ def _neutralize_marker(text: str) -> str:
 
 
 def _icon_vote(variants):
-    """Persistence-aware kill/knock decision over one merged line's reads. Returns
-    (decision, stats). A true elimination shows a SUSTAINED run of kill-icon reads (the skull is
-    present the whole ~6s); a detector false positive is sparse/isolated. So require both a
-    contiguous kill-run AND a minimum kill fraction, else default to knock ('gun')."""
+    """Persistence-aware marker decision over one merged line's reads. Returns
+    (decision, stats). A genuine glyph shows a SUSTAINED run of kill-class reads (it is present
+    the whole ~6s); a detector false positive is sparse/isolated. So require both a contiguous
+    kill-run AND a minimum kill fraction, else default to the 'gun' class.
+
+    !! LANDMINE: ICON_VOTE_ENABLED is NOT safe to flip on without its own polarity pass. This
+    function's reasoning was written as "a sustained kill-icon run means a true ELIMINATION",
+    which the 2026-08-27 correction inverts -- a sustained run now means a KNOCK. The logic is
+    deliberately left unchanged because it is log-only today (ICON_VOTE_ENABLED = False,
+    ICON_VOTE_LOG = True); the returned class is still a correct MARKER class either way, and
+    only its interpretation as an event type moved. Anyone enabling the vote must revisit
+    DESIGN_persistence_aware_icon_vote.md first.
+    """
     seq = [m for (_, txt) in sorted(variants, key=lambda v: v[0]) if (m := _gap_marker_class(txt))]
     n = len(seq)
     n_kill = seq.count('kill')
@@ -450,8 +478,13 @@ def _icon_vote(variants):
 
 
 def _apply_icon_decision(text: str, decision: str) -> str:
-    """Force the merged line's marker to match the vote so downstream has_kill_marker() yields
-    the right event_type. has_kill_marker only needs one kill token present."""
+    """Force the merged line's marker to match the vote so the downstream last-icon test yields
+    the right event_type. That test only needs one marker token present.
+
+    Note post-2026-08-27: injecting <KILL_ICON> here now yields 'Knock' downstream, not 'Kill'.
+    Left unchanged on purpose -- it writes a MARKER, and the marker's meaning is what moved.
+    Inert today (ICON_VOTE_ENABLED = False); see the landmine note on _icon_vote.
+    """
     out = _ICON_TOKEN_RE.sub('<GUN_ICON>', text)
     if decision == 'kill':
         out = out.replace('<GUN_ICON>', '<KILL_ICON>', 1)
@@ -1557,8 +1590,9 @@ class ChannelWorker(threading.Thread):
 
                         # --- OCR inference: EasyOCR → TrOCR → Tesseract ---
                         if USE_EASYOCR:
-                            # img = original color crop; enables red-skull knock/kill
-                            # classification of icon gaps (see detect_kill_skull).
+                            # img = original color crop; enables red-glyph knock/kill
+                            # classification of icon gaps (see detect_kill_skull -- the
+                            # glyph marks a KNOCK, polarity corrected 2026-08-27).
                             text = ocr_with_easyocr(saving_img, color_img=img)
                         elif USE_TROCR:
                             try:
@@ -1937,7 +1971,8 @@ class ChannelWorker(threading.Thread):
             # ShieldBroken and the rest are untouched. Deliberately carries an explicit
             # "Kill"/"Knock" rather than rewriting the icon marker: _apply_icon_decision rewrites
             # the FIRST marker while parsers types from the LAST, and the marker channel's polarity
-            # is itself under correction -- an explicit verdict survives that fix unchanged.
+            # was itself corrected on 2026-08-27 -- the explicit verdict survived that fix unchanged,
+            # which is exactly why it was built this way.
             pair_verdict = ""
             if evidence:
                 _v, _reason, _ = killfeed_pairs.resolve(evidence)

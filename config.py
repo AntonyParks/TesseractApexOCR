@@ -750,15 +750,30 @@ ELO_AUTOREBUILD            = True
 ELO_AUTOREBUILD_INTERVAL   = 600    # seconds between rebuild starts
 ELO_AUTOREBUILD_CLEAN_EVERY = 6     # every Nth cycle is a full dedupe re-cluster
 
-# Knock vs kill distinction (2026-07-04). The Apex killfeed marks an actual elimination with a
-# small RED skull glyph next to the victim's name; a knockdown line shows only the weapon icon.
+# Knock vs kill distinction. POLARITY CORRECTED 2026-08-27 (commit a8b8fca): the small RED glyph
+# in the icon gap marks a KNOCK -- it is the down-arrow, not an elimination skull. The 2026-07-04
+# reading was backwards, and the crops KNOWN_ISSUES.md cited for it are falsified there.
 # (A separate ORANGE circular badge marks the kill leader on either line type -- not a kill
-# signal.) When the EasyOCR path has the original color crop, it checks each icon gap for the
-# red skull and emits <KILL_ICON> instead of <GUN_ICON>. With this flag on, parsers.py maps
-# skull lines to event_type='Kill' and plain gap lines to 'Knock'; match_detector/elo only
-# consume 'Kill', so knockdowns no longer inflate kill counts. Only meaningful for the EasyOCR
-# path -- TrOCR/Tesseract paths never emit <KILL_ICON>, so leave this False if reverting to
-# those engines or every kill would be classified as a knock.
+# signal, and detect_kill_skull already rejects it.) When the EasyOCR path has the original color
+# crop, it checks each icon gap for that glyph and emits <KILL_ICON> instead of <GUN_ICON>. The
+# TOKEN NAME IS HISTORICAL and deliberately NOT renamed: it appears in live OCR output, committed
+# golden JSONL, crops/, and months of events.raw_text.
+#
+# With this flag on, parsers.py maps GLYPH lines to event_type='Knock' and PLAIN gap lines to
+# 'Kill'; match_detector/elo consume only 'Kill'/'BleedOut'.
+#
+# Proof (tools/golden/bleedout_polarity.py, no labels involved -- a player who bleeds out was
+# knocked and never finished, so the earlier line for that victim is a knock by definition):
+# 782 rows proven to be knocks carry the glyph 63.3% of the time vs a 33.1% base rate over 60,512
+# combat rows; the matched control (same bleed-outs, non-matching victim, same streamer + window,
+# n=5520) lands at 29.5%, i.e. the base rate.
+#
+# CAUTION: detect_kill_skull's fail-safe bails to "no glyph" on ambiguity. That used to mean
+# 'Knock' (harmless, never fed ELO); it now means 'Kill' and DOES feed ELO, so detector misses
+# manufacture phantom eliminations. See the notes at ocr.py:detect_kill_skull.
+#
+# Only meaningful for the EasyOCR path -- TrOCR/Tesseract paths never emit <KILL_ICON>, so leave
+# this False if reverting to those engines or every kill would be classified as a knock.
 KNOCK_KILL_DISTINCTION = True
 
 # ==================== TROCR (DISABLED) ====================

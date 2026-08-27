@@ -87,6 +87,14 @@ STICKY_VIC_ANCHOR_SIM = 0.85
 #    that is SUSTAINED past STICKY_CHAIN_MIN_SPAN_SECONDS (a multi-minute sticky line) -- a short
 #    in-fight burst is kept -- with an absolute HARD_CAP backstop for a pathologically fast sticky
 #    line. Over-collecting a non-ELO knock costs only timeline noise, never ELO accuracy.
+#
+# CAVEAT after the 2026-08-27 polarity correction (see config.KNOCK_KILL_DISTINCTION): the two
+# populations these caps govern have SWAPPED. Rows that used to arrive as 'Knock' now arrive as
+# 'Kill' and hit the strict ELO regime, and vice-versa. The reasoning above still holds per TYPE --
+# a real kill still can't repeat, a real knock still can -- but the caps were tuned against the old
+# mix and are deliberately NOT retuned in that commit. Expect the Kill/Knock row split to move; the
+# invariant to check is that SUM(read_count) per decode-hour is roughly conserved, since suppression
+# folds read_count onto the kept row rather than discarding it.
 STICKY_CHAIN_MIN_SPAN_SECONDS = 180   # non-ELO: chain must persist this long before span-suppress
 STICKY_CHAIN_HARD_CAP         = 8     # non-ELO: absolute row cap regardless of span
 STICKY_ELO_EVENT_TYPES = frozenset({"Kill", "BleedOut"})  # strict suppression (these feed ELO)
@@ -207,8 +215,11 @@ CREATE TABLE IF NOT EXISTS events (
     source           TEXT    DEFAULT 'trocr',
     gemini_corrected INTEGER DEFAULT 0,
     crop_filename    TEXT    DEFAULT '',
-    -- Audit provenance: icon_vote is the kill/knock icon-vote decision for this line ('kill'/'gun'/
-    -- '' if no marker). read_count is the total OCR reads absorbed by this event: the reads that
+    -- Audit provenance: icon_vote is the MARKER CLASS decided for this line ('kill'/'gun'/'' if no
+    -- marker). NOTE the class names are historical: since the 2026-08-27 polarity correction a
+    -- stored 'kill' means the red glyph was present, which means the line is a KNOCK. Rows written
+    -- before that date carry the same class values with the opposite event_type -- compare against
+    -- event_type, never assume. read_count is the total OCR reads absorbed by this event: the reads that
     -- merged into its flush emission (len(variants) in ocr.flush_old_events) plus the reads of any
     -- later re-emissions folded onto this row by the dedup / sticky-line suppression below. A low
     -- value flags a shaky one-off read; a high value a long-lived or sticky line.

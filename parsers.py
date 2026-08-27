@@ -215,8 +215,9 @@ def split_by_gun_icon(text: str, positional: bool = False) -> Tuple[str, Optiona
     # align_and_vote() lowercases OCR variants, turning <GUN_ICON> into <gun_icon>.
     text = re.sub(r'\bgunicon\b', '<GUN_ICON>', text, flags=re.IGNORECASE)
     text = re.sub(r'<gun_icon>', '<GUN_ICON>', text, flags=re.IGNORECASE)
-    # <KILL_ICON> (red elimination skull detected in the gap) splits identically -- the
-    # knock/kill distinction is handled by the caller via has_kill_marker(), not here.
+    # <KILL_ICON> (red glyph detected in the gap; it marks a KNOCK -- see the polarity note at
+    # the last-icon test below) splits identically. The knock/kill distinction is decided by the
+    # caller from the LAST marker, not here; this normalisation is deliberately marker-agnostic.
     text = re.sub(r'\bkillicon\b', '<GUN_ICON>', text, flags=re.IGNORECASE)
     text = re.sub(r'<kill_icon>', '<GUN_ICON>', text, flags=re.IGNORECASE)
 
@@ -672,20 +673,36 @@ def _parse_killfeed_line_raw(line: str, db, timestamp: Optional[float] = None) -
     event_type = None
     low = canonical.lower()
 
-    # Knock vs kill: the OCR layer emits <KILL_ICON> when the red elimination skull was
-    # detected in the icon gap, <GUN_ICON> otherwise. A skull line is a confirmed
-    # elimination ('Kill'); a plain gap line is a knockdown ('Knock') -- the victim may be
-    # revived and the pair may legitimately recur (knock+finish, revive/respawn cycles).
-    # With KNOCK_KILL_DISTINCTION off, everything stays 'Kill' (legacy behavior; required
-    # for OCR paths that never emit <KILL_ICON>, e.g. TrOCR/Tesseract).
+    # Knock vs kill. POLARITY CORRECTED 2026-08-27 (commit a8b8fca) -- read this before "fixing" it.
+    #
+    # The OCR layer emits <KILL_ICON> when it finds the small red glyph in the icon gap, <GUN_ICON>
+    # otherwise. That glyph marks a KNOCK: it is the red down-arrow, not an elimination skull. The
+    # 2026-07-04 reading had it backwards, so this expression used to map glyph->Kill.
+    #
+    # Proof, from game mechanics with no labels involved (tools/golden/bleedout_polarity.py): a
+    # player who bleeds out was knocked and NEVER finished, so for any "[Bleed Out] V" row the
+    # earlier "A <glyph?> V" line is a knock by definition. Over 8 weeks, 782 rows proven knocks
+    # that way carry the glyph 63.3% of the time against a 33.1% base rate over 60,512 combat rows;
+    # the matched control (same bleed-outs, non-matching victim, same streamer and window, n=5520)
+    # lands at 29.5%, i.e. exactly the base rate. The crops KNOWN_ISSUES.md cited for the old
+    # polarity are falsified in place there.
+    #
+    # The <KILL_ICON> TOKEN NAME IS HISTORICAL and deliberately NOT renamed -- it appears in live
+    # OCR output, committed golden JSONL, crops/, and months of events.raw_text. Only the meaning
+    # moved. Downstream, match_detector/elo consume 'Kill'/'BleedOut' and never 'Knock'.
+    #
+    # With KNOCK_KILL_DISTINCTION off, everything stays 'Kill' (legacy behavior; required for OCR
+    # paths that never emit <KILL_ICON>, e.g. TrOCR/Tesseract). The `and` below short-circuits to
+    # preserve that branch byte-identically.
+    #
     # Event type from the LAST icon marker. For a single-icon line this is byte-identical to "any
     # kill icon present" (the only icon IS the last). For a two-row concat ("A <gun> B <kill> C") it
     # types the BOTTOM row that split_by_gun_icon now pairs (bead q6e), so a stray kill-icon on the
-    # top row can't mislabel a bottom-row knock as a Kill (or vice-versa).
+    # top row can't mislabel a bottom-row line (or vice-versa).
     _icons = re.findall(r"<\s*(kill|gun)[_\s]*icon\s*>|\b(kill|gun)icon\b", low)
     _last_icon = next((a or b for a, b in reversed(_icons)), None)
-    has_kill_marker = (_last_icon == "kill")
-    gun_line_type = "Kill" if (has_kill_marker or not KNOCK_KILL_DISTINCTION) else "Knock"
+    has_knock_marker = (_last_icon == "kill")   # 'kill' is the MARKER class; it means a knock
+    gun_line_type = "Knock" if (has_knock_marker and KNOCK_KILL_DISTINCTION) else "Kill"
 
     # Ignore HUD banners/prompts that can contain a gun icon glyph but are
     # never kill lines (player-join banner, ability-upgrade prompt). Must run

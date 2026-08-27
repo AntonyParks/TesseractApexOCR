@@ -3,6 +3,26 @@ Claude with tool-use structured output; Claude transcribes every kill/knock/blee
 read. Aggregated + deduped, this is the golden ground-truth kill list to compare against the OCR
 pipeline (catches kills OCR garbled or whose narrow zone clipped).
 
+!! THE kill/knock LABELS IN THE EXISTING data/vision_reads.jsonl ARE INVERTED, AND CIRCULAR.
+   (2026-08-27, commit a8b8fca.) The prompt below USED TO define the classes as
+       kill  = weapon icon WITH a small red skull
+       knock = weapon icon only, NO skull
+   i.e. it TOLD the model to apply the very rule that was later proven backwards. So those labels
+   are not an independent observation of kill-vs-knock at all: they are a report of GLYPH PRESENCE
+   under an inverted name. Two consequences, both important:
+
+     * The "69.7% accuracy against vision ground truth" figure quoted across this repo is NOT a
+       kill/knock accuracy. It is inter-rater agreement between the model and detect_kill_skull on
+       whether the glyph was visible -- consistent with the independently measured ~63% glyph
+       reliability, and useless as a polarity gate. NEVER gate a kill/knock decision on this file.
+     * The file is still USEFUL for OCR text accuracy (names, transcription), and its kind labels
+       are recoverable by simply SWAPPING kill <-> knock -- but do that explicitly and knowingly,
+       and remember ~36% of multi-frame events carry self-contradictory kinds regardless.
+
+   The prompt and schema below are CORRECTED so a future run is right. That means this tool no
+   longer matches the committed data/vision_reads.jsonl it produced; re-running costs API budget
+   and is currently ruled out, so the stale file is kept as-is with this warning instead.
+
 Usage:
   python _vision_read.py sample 8        # read 8 evenly-spaced crops, print (validation)
   python _vision_read.py run [batch]     # read ALL crops (batch imgs/call, default 6) -> jsonl
@@ -39,7 +59,7 @@ _TOOL = {
                                     "attacker": {"type": "string", "description": "Left name (incl. [CLAN] tag if shown), '' if unreadable/absent."},
                                     "victim": {"type": "string", "description": "Right name (incl. [CLAN] tag if shown)."},
                                     "kind": {"type": "string", "enum": ["kill", "knock", "bleedout", "other"],
-                                             "description": "kill=weapon icon WITH a small red skull; knock=weapon icon only, no skull; bleedout='[Bleed Out]' text between names; other=shield-broken/ping/non-elimination."},
+                                             "description": "knock=weapon icon WITH a small red down-arrow glyph beside the victim name; kill=weapon icon only, NO red glyph; bleedout='[Bleed Out]' text between names; other=shield-broken/ping/non-elimination."},
                                 },
                                 "required": ["attacker", "victim", "kind"],
                             },
@@ -57,8 +77,12 @@ _PROMPT = (
     "Each image is a crop of the Apex Legends kill feed (top-right of the screen), in time order.\n"
     "Transcribe EVERY feed line you can read in each image. A feed line is 'ATTACKER <icon> VICTIM'.\n"
     "Classify each line's kind:\n"
-    "- kill: the weapon icon has a small RED SKULL next to it (a confirmed elimination).\n"
-    "- knock: a weapon icon only, NO red skull (a knockdown).\n"
+    "- knock: a small RED DOWN-ARROW glyph sits between the weapon icon and the victim name "
+    "(the victim was knocked down, not killed).\n"
+    "- kill: the weapon icon only, with NO red glyph before the victim name (a confirmed "
+    "elimination).\n"
+    "  Judge ONLY by whether that red glyph is present. Do NOT use the line's position in the "
+    "feed, and do not assume the upper line is the kill.\n"
     "- bleedout: the words '[Bleed Out]' appear between the two names (a knocked player bled out).\n"
     "- other: 'Enemy Shield Broken', pings ('spotted', 'pinged'), 'X is the new Kill Leader', join banners, etc.\n"
     "Read names EXACTLY as shown, including any [CLAN] tag in brackets. Players often have numbers or "

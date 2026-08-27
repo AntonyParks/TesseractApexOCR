@@ -54,11 +54,21 @@ PAIR_NAME_SIM = 0.60
 MIN_NAME_CHARS = 3
 
 # ORIENTATION. Apex's killfeed lists newest at the TOP, so of two rows for one event the upper is the
-# later one -- the finish. Confirmed two ways: user-labelled screenshots (2026-08-24) where the upper
-# row measured 0 red pixels and the lower 186-262; and the golden game, where today's detector marked
-# the upper row KILL in 0 of 6 pairs and the lower row in 4 of 6, i.e. the red arrow rides the LOWER
-# row. Both readings agree the arrow marks a KNOCK, which is the opposite of what detect_kill_skull
-# assumes. Kept as a named constant rather than inlined so the direction is auditable in one place.
+# later one -- the finish. Supporting readings: user-labelled screenshots (2026-08-24) where the upper
+# row measured 0 red pixels and the lower 186-262; and the golden game, where the detector marked the
+# upper row KILL in 0 of 6 pairs and the lower row in 4 of 6, i.e. the red arrow rides the LOWER row.
+#
+# These VALUES ARE UNCHANGED by the 2026-08-27 polarity correction, and must stay that way -- they
+# were derived from row ORDER, independently of what the glyph means, so the correction to
+# detect_kill_skull's polarity leaves them exactly right. Flipping them "to match" is the most likely
+# over-correction here. (The stale clause that used to sit here, saying the arrow reading was "the
+# opposite of what detect_kill_skull assumes", is now simply resolved: see parsers.py's last-icon
+# test and tools/golden/bleedout_polarity.py.)
+#
+# SEPARATELY: this rule is still UNPROVEN. Scored against the only data with verifiable screen order
+# it is 1 correct of 2, and the bleed-out control gives n=94 with zero events -- too small either way.
+# It is recorded but not applied (PAIR_VERDICT_ENABLED = False). Do not promote it on the strength of
+# the polarity result; that result says nothing about row order.
 UPPER_ROW_IS = "Kill"
 LOWER_ROW_IS = "Knock"
 

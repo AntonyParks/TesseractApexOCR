@@ -1,8 +1,16 @@
 """Aggregate vision reads -> golden ground-truth kill list; diff against the OCR pipeline's kills.
 
-A death = a victim in a kill (skull) OR bleedout line. Dedup by victim (a victim dies once, unless
+A death = a victim in a kill OR bleedout line. Dedup by victim (a victim dies once, unless
 a respawn separates two deaths by a long gap). Then match golden victims against the OCR distinct
 eliminations to see what OCR missed.
+
+!! POLARITY (2026-08-27, commit a8b8fca): this reads `kind == 'kill'` straight out of
+vision_reads.jsonl, and those labels are INVERTED -- the prompt that produced them defined 'kill' as
+"weapon icon WITH a red skull", which is actually a KNOCK. So the "golden deaths" this computes are
+built largely from KNOCK lines, and every recall/miss figure derived from it is unsound on the
+kill/knock axis. The bleedout half is fine (it keys on '[Bleed Out]' text, not the glyph).
+Not silently swapped here: doing so would change published numbers implicitly. Fix deliberately,
+alongside a decision about whether to re-run vision_read.py at all. See tools/golden/vision_read.py.
 """
 import json, os, re
 from difflib import SequenceMatcher

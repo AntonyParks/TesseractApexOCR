@@ -41,6 +41,14 @@ def xmatch(gv, ov):
     return False
 
 
+# POLARITY NOTE (2026-08-27, commit a8b8fca): the red glyph marks a KNOCK, not an elimination, and
+# vision_reads.jsonl's kind labels were produced by a prompt that asserted the opposite -- so the
+# "red skull => real kill" reasoning in the two notes below is inverted. The two DROPPED misreads
+# stand for their own reasons (chat text; a line the pipeline read as a knock). The two we KEPT as
+# "genuine misses" because "a red skull is clearly visible" are the ones to re-examine: under the
+# corrected polarity a visible glyph makes them knocks. Left unchanged pending a deliberate pass --
+# do not treat this overlay as polarity-correct.
+#
 # Verified golden corrections (crop-checked reversible OVERLAY; vision_reads.jsonl is left UNTOUCHED).
 # Claude vision (opus, 1/sec) made two NON-kill misreads, each confirmed against the kf_crop pixels:
 #   t~536  "we lose to the 6'7 robot?"  = CHAT text overlaid on the death-recap screen (crop 0536.png),

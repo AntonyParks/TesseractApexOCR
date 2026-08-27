@@ -1,7 +1,12 @@
-"""Diagnose why detect_kill_skull misses a visible skull. Replays the exact pipeline path on a
+"""Diagnose why detect_kill_skull misses a visible red glyph. Replays the exact pipeline path on a
 crop (preprocess -> EasyOCR word boxes -> gap -> map to original coords) and dumps EVERY red
 connected component in the gap region with all measured properties vs the thresholds, so we can
-see which gate rejects the real skull."""
+see which gate rejects the real glyph.
+
+Polarity note (2026-08-27, commit a8b8fca): "skull" here is historical -- the glyph is the red
+down-arrow and it marks a KNOCK. This tool is unaffected: it diagnoses glyph DETECTION, which is
+polarity-agnostic. Only remember that a detection now means Knock, and that a MISS now means Kill
+and therefore feeds ELO -- so misses matter more than they used to."""
 import sys, os
 import cv2, numpy as np
 import ocr as ocr_mod

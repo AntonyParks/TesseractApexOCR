@@ -397,7 +397,32 @@ design:** each sticky chain keeps its first ~4 rows (matching live-fix semantics
 phantom names (e.g. `counler`, 3 matches / K=4) can still appear — see the "Remaining
 non-killfeed / garbled entries" entry.
 
-## ~~Knockdowns counted as kills~~ FIXED 2026-07-04 (skull-based knock/kill distinction)
+## ~~Knockdowns counted as kills~~ FIXED 2026-07-04 — **POLARITY RETRACTED 2026-08-27**
+
+> **RETRACTION (2026-08-27, commit `a8b8fca`).** The *structure* of this entry is right — the
+> killfeed does show a knockdown and its finish as separate lines, and collapsing them did inflate
+> kills. The **direction is backwards**: the small red glyph marks a **KNOCK** (it is the red
+> down-arrow), not an elimination. There is no skull.
+>
+> **The crop evidence cited below does not hold.** Re-measured with `detect_kill_skull`'s own HSV
+> ranges: `20260703_151422_line0_24c8_raw.png` — the file called "weapon+red skull" — has **0 red
+> pixels**, as does `..._151351_line0_24c8...` called "weapon-only". Both share phash `24c8` and
+> size 325×19: they are **one persistent line re-saved**, not a knock/finish pair. Every
+> red-carrying crop in that minute is `line1`/`line2` — *lower* rows — while `line0` (top) is
+> consistently 0. That is the inversion, visible in the very crops used to argue against it.
+>
+> **The "only 34% had the skull" figure was never evidence of direction** — it is just the base
+> rate at which the glyph appears (independently re-measured at 33.1% over 60,512 combat rows).
+> It says the glyph is present on a third of lines; it says nothing about which third.
+>
+> **What settled it** (`tools/golden/bleedout_polarity.py`, game mechanics, no labels): a player
+> who bleeds out was knocked and never finished, so for any `[Bleed Out] V` row the earlier
+> `A <glyph?> V` line is a knock by definition. 782 such rows carry the glyph **63.3%** of the
+> time vs the 33.1% base rate; the matched control (same bleed-outs, non-matching victim, same
+> streamer and window, n=5520) lands at **29.5%** — the base rate. The fix is a one-expression
+> flip in `parsers.py`; the `<KILL_ICON>` token name is kept for compatibility.
+>
+> Everything below is retained as the historical record of the 2026-07-04 change.
 
 User-identified (2026-07-04): the killfeed shows a knockdown (`A [weapon] B`) and the actual
 elimination (`A [weapon] [RED skull] B`) as separate lines; the gap heuristic collapsed both
