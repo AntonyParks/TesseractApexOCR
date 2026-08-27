@@ -64,6 +64,19 @@ labels/labels_wordlevel_synth.csv
 # Rolling DB/CSV/JSON backup snapshots (killfeed.db.bak_*, *.csv.bak_*, etc.)
 *.bak_*
 
+# Pre-migration / pre-trim DB snapshots. `*.db` above only matches names ENDING in .db, so these
+# suffixed copies (killfeed.db.premigration_original, killfeed.db.pretrim_20260810) slipped through.
+killfeed.db.*
+elo.db.*
+
+# Runtime name cache, rebuilt from the DB on demand; large and churns constantly.
+player_names.json
+player_names.json.*
+
+# Endgame/champion-screen frame dumps. Regenerable, and currently multiple GB — fencing this off so
+# an `git add -A` can never pick it up.
+endgame_frames/
+
 # Run logs & debug image/array dumps
 logs/
 scratch/*.png

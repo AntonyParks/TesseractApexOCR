@@ -1,10 +1,40 @@
-# TesseractApexOCR: Master Guidance & Documentation
+# TesseractApexOCR
 
-This document provides a comprehensive overview of the **TesseractApexOCR** project structure, architecture, running commands, database schemas, and critical engineering rules. **AI LLMs should refer to this document before making any changes.**
+**A skill-rating leaderboard for Apex Legends, built entirely from what is visible on public Twitch streams.**
+
+There is no public match API for Apex Legends, so this project reconstructs one from pixels. It watches
+many Twitch channels concurrently, locates the in-game killfeed on each video frame, reads it with OCR,
+and turns that noisy text into a structured event log — who knocked, killed, or eliminated whom, and in
+what order. Those events are grouped into matches and fed to a Glicko-2 rating system that ranks players
+by how long they survive against the field.
+
+The interesting problems here are not the OCR call itself; they are everything downstream of it:
+
+- **Reading a moving target.** The killfeed is small, semi-transparent, and overlaid on arbitrary game
+  footage, at whatever resolution and bitrate each streamer happens to use. Thresholds tuned on one
+  channel do not transfer to another, which rules out most of the obvious approaches.
+- **The same player, spelled twenty ways.** OCR output has to be folded back onto stable identities
+  without merging two genuinely different players — handled by fuzzy matching with explicit
+  digit-conflict and confusion-pair guards.
+- **Deciding what counts as a death.** A knock is not a death; a knock followed by a finish is one.
+  Getting this wrong corrupts the elimination order the entire rating depends on, so classification
+  decisions are measured against a human-verified ground-truth set before they are trusted.
+- **Running unattended.** Streams drop, workers stall, and the UI changes between game patches. The
+  capture stack supervises and restarts itself, and rating rebuilds run continuously against live data.
+
+Deliberately conservative about its own accuracy: claims are gated behind measurement against a
+committed golden dataset, and unproven signals ship logging-only behind feature flags until the numbers
+justify enabling them.
+
+**Stack:** Python (OpenCV, EasyOCR, PyAV, streamlink) · SQLite · FastAPI · Next.js/TypeScript frontend
+
+> **Note for AI coding agents:** this file is also the engineering reference for the project — structure,
+> commands, database schemas, and the rules below are binding. Read it, and `CLAUDE.md`, before changing
+> anything.
 
 ---
 
-## 📌 Project Overview
+## 📌 Technical Overview
 TesseractApexOCR is a real-time, multi-channel Twitch stream capture and parser for **Apex Legends killfeeds**. It locates the killfeed region on screen, extracts text via OCR, groups events chronologically into match sessions, normalizes player names, and computes career ELO ratings based on match survival order.
 
 **OCR engine**: `EasyOCR` (fine-tuned, `config.py` → `USE_EASYOCR=True`) is the active engine. A fine-tuned `TrOCR` model also exists (`models/trocr_apex/`, `config.py` → `USE_TROCR`) and historically measured ~97% avg string similarity on an older, now-deleted ground-truth set — that number is unverified against current data. A fresh, human-verified benchmark of the current EasyOCR model measured ~67% avg similarity. **This is an open, unresolved decision, not a settled one** — EasyOCR is active mainly because it was already mid-flight when this was last touched; revisit before trusting production accuracy numbers. `pytesseract` remains as a last-resort fallback.
