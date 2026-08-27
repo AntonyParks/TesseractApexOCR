@@ -59,22 +59,39 @@ def replay(reads, collect_frames: bool, merge_guard: bool = False):
     True reproduces the planned collect-then-dispatch, so the two can be diffed."""
     event_tracker = defaultdict(list)
     event_crops = {}
+    event_pos = {}
     emitted = []
 
     def flush(now):
-        for tup in ocr.flush_old_events(event_tracker, now, event_crops, "golden"):
-            # 7th element is the pair-evidence list (bead 6ph); the snapshot records only its
-            # presence, since Signal objects are not JSON and the baseline must stay diffable.
+        for tup in ocr.flush_old_events(event_tracker, now, event_crops, "golden", None, event_pos):
+            # 7th element is the pair-evidence list (bead 6ph), 8th the position dict (bead 8a8).
+            # The snapshot records NEITHER: Signal objects are not JSON, and position must stay
+            # invisible here BY DESIGN -- that is exactly the assertion this harness makes, that
+            # recording position changes nothing the tracker emits.
             last_seen, best_text, _crop, crop_filename, icon_vote, read_count = tup[:6]
             emitted.append({"t": round(last_seen, 2), "text": best_text,
                             "icon_vote": icon_vote, "read_count": read_count,
                             "crop": crop_filename})
 
-    def dispatch(now, text, crop):
+    def _top_of(r):
+        """Screen-order scalar for a committed golden read.
+
+        The committed reads.jsonl carries NO `box` field (checked: 0 of 1110 rows) -- only `ri`.
+        So the harness falls back to the region index, exactly as killfeed_pairs.LineRead.order
+        documents. That means this proves PLUMBING and NO-REGRESSION, not pixel behaviour;
+        tools/golden/capture_game.py does write `box`, so a re-capture would give real tops.
+        """
+        box = r.get("box")
+        if isinstance(box, (list, tuple)) and len(box) >= 2:
+            return int(box[1])
+        return int(r.get("ri", 0))
+
+    def dispatch(now, text, crop, top=None):
         canonical = ocr.find_recent_match(text, event_tracker, now)
         event_tracker[canonical].append((now, text))
         prev = event_crops.get(canonical, (None, ""))
         event_crops[canonical] = (None, crop or prev[1])
+        ocr._note_line_position(event_pos, canonical, now, top)
 
     by_frame = defaultdict(list)
     for r in reads:
@@ -103,9 +120,10 @@ def replay(reads, collect_frames: bool, merge_guard: bool = False):
                 event_tracker[key].append((now, text))
                 prev = event_crops.get(key, (None, ""))
                 event_crops[key] = (None, (r.get("crop") or "") or prev[1])
+                ocr._note_line_position(event_pos, key, now, _top_of(r))
         else:
             for r in frame:
-                dispatch(now, r.get("text") or "", r.get("crop") or "")
+                dispatch(now, r.get("text") or "", r.get("crop") or "", _top_of(r))
         flush(now)
 
     flush(float("inf"))          # drain every remaining track

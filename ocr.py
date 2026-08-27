@@ -610,7 +610,37 @@ def pick_best_variant(variants):
     return normalized if normalized else consensus
 
 
-def flush_old_events(event_tracker, now, event_crops=None, streamer="", event_evidence=None):
+def _note_line_position(event_pos: dict, key: str, now: float, top) -> None:
+    """Record where on screen this track's line was seen, and when it first appeared (bead 8a8).
+
+    Apex lists the killfeed newest-at-TOP and pushes existing rows DOWN, so for ONE physical line
+    `top` is non-decreasing over its life. That single invariant is what makes "a genuinely new line
+    appeared" separable from "the same line was read again" -- a distinction nothing in the pipeline
+    could make before, which is why an 8-second repeat rule measured as pure noise (the true-finish
+    marker shape occurred on 44.6% of victims who were never finished vs 43.0% of those who were).
+
+    Kept in a PARALLEL dict rather than widened into event_tracker's (now, text) tuples: _icon_vote
+    unpacks exactly 2 on every flush (ICON_VOTE_LOG is True) and pick_best_variant unpacks 2 on its
+    <3 branch, so a third element would raise ValueError in every worker thread.
+    """
+    if top is None:
+        return
+    top = int(top)
+    p = event_pos.get(key)
+    if p is None:
+        event_pos[key] = {"first": now, "last": now, "top_first": top,
+                          "top_last": top, "top_min": top, "top_max": top}
+        return
+    p["last"] = now
+    p["top_last"] = top
+    if top < p["top_min"]:
+        p["top_min"] = top
+    if top > p["top_max"]:
+        p["top_max"] = top
+
+
+def flush_old_events(event_tracker, now, event_crops=None, streamer="", event_evidence=None,
+                     event_pos=None):
     to_write = []
     to_delete = []
     for canonical_text, variants in event_tracker.items():
@@ -644,8 +674,11 @@ def flush_old_events(event_tracker, now, event_crops=None, streamer="", event_ev
                 # persisted as read_count so a single-read (shaky) event is distinguishable from a
                 # line seen dozens of times, and sticky re-emissions accumulate onto the kept row.
                 evidence = (event_evidence or {}).get(canonical_text, [])
+                # READ pos here, never pop: a track whose best_text is falsy still reaches
+                # to_delete below, so popping in this branch would leak those entries.
+                pos = (event_pos or {}).get(canonical_text)
                 to_write.append((last_seen, best_text, crop, crop_filename, icon_vote,
-                                 len(variants), evidence))
+                                 len(variants), evidence, pos))
             to_delete.append(canonical_text)
     for canonical_text in to_delete:
         del event_tracker[canonical_text]
@@ -654,6 +687,10 @@ def flush_old_events(event_tracker, now, event_crops=None, streamer="", event_ev
         # Must pop alongside event_crops or a worker running for hours leaks one list per track.
         if event_evidence is not None:
             event_evidence.pop(canonical_text, None)
+        # Same leak, and it also matters for correctness: a canonical text that recurs later must
+        # start a FRESH "first" rather than inheriting the previous track's first-seen time.
+        if event_pos is not None:
+            event_pos.pop(canonical_text, None)
     return to_write
 
 
@@ -1112,6 +1149,9 @@ class ChannelWorker(threading.Thread):
         # two, and _icon_vote runs on every flush because ICON_VOTE_LOG is True, so a third element
         # would raise ValueError on the first flushed track in every worker. (bead 6ph)
         event_evidence: dict[str, list] = {}
+        # Screen position + first-seen per track, same parallel-dict pattern and for the same
+        # reason (bead 8a8). See _note_line_position for what the position is FOR.
+        event_pos: dict[str, dict] = {}
         last_process    = 0.0
         _frames_active  = 0      # frames where killfeed was visible → OCR ran
         _frames_skipped = 0      # frames where killfeed was blank   → OCR skipped
@@ -1691,7 +1731,7 @@ class ChannelWorker(threading.Thread):
                             if _li not in _assign:
                                 _assign[_li] = _tx
 
-                    for line_idx, _top, text, saving_img, crop_filename in frame_lines:
+                    for line_idx, region_top, text, saving_img, crop_filename in frame_lines:
                         canonical_text = _assign.get(line_idx)
                         if canonical_text is None:
                             canonical_text = find_recent_match(text, event_tracker, now)
@@ -1702,9 +1742,17 @@ class ChannelWorker(threading.Thread):
                         _sig = pair_signals.get(line_idx)
                         if _sig is not None:
                             event_evidence.setdefault(canonical_text, []).append(_sig)
+                        if LINE_POSITION_TRACK:
+                            # Wrapped: an unhandled raise here reaches the worker's outer handler
+                            # and terminates capture for this channel (bead 8a8).
+                            try:
+                                _note_line_position(event_pos, canonical_text, now, region_top)
+                            except Exception as _e:
+                                print(f"[{self.streamer}] line-position note failed: "
+                                      f"{type(_e).__name__}: {_e}")
 
                     completed = flush_old_events(event_tracker, now, event_crops, self.streamer,
-                                                 event_evidence)
+                                                 event_evidence, event_pos)
                     if completed:
                         self._write_events(completed)
 
@@ -1959,7 +2007,7 @@ class ChannelWorker(threading.Thread):
         # order); the spectate-specific corruption is the SQUADS counter, which is gated separately.
         import db_log
         for (event_time, best_text, crop, crop_filename, icon_vote, read_count,
-             evidence) in completed_events:
+             evidence, pos) in completed_events:
             with self.db_lock:
                 parsed = parse_killfeed_line(best_text, self.db, event_time)
             if not parsed['event_type']:
@@ -2002,6 +2050,28 @@ class ChannelWorker(threading.Thread):
                 self._squads_read_asap = True   # re-read squads-left soon (a decrement is likely)
 
             timestamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(event_time))
+
+            # Line identity (bead 8a8). `timestamp` above is the track's LAST-seen time at flush;
+            # first_seen is when it OPENED. Same format so the two columns join. Guarded: pos is
+            # None whenever LINE_POSITION_TRACK was off or the region had no usable top, and
+            # strftime(None) raises.
+            first_seen = ""
+            line_top = line_top_last = line_top_min = line_top_max = None
+            if pos:
+                try:
+                    first_seen = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(pos["first"]))
+                    line_top, line_top_last = int(pos["top_first"]), int(pos["top_last"])
+                    line_top_min, line_top_max = int(pos["top_min"]), int(pos["top_max"])
+                    if LINE_POSITION_LOG and line_top_min < line_top:
+                        # A later read landed ABOVE where the track opened. Impossible for one
+                        # physical line, so the tracker merged two -- the residual SAME_FRAME_MERGE_GUARD
+                        # miss, now directly observable instead of inferred.
+                        print(f"[LinePos:{self.streamer}] MERGED TRACK '{best_text[:40]}' "
+                              f"top {line_top}->{line_top_last} (min {line_top_min}) "
+                              f"reads={read_count}")
+                except Exception as _e:
+                    print(f"[{self.streamer}] line-position derive failed: {type(_e).__name__}: {_e}")
+
             print(
                 f"[{self.streamer}] [{timestamp}] {parsed['canonical']}  "
                 f"(event={parsed['event_type']}, atk={parsed['attacker']}, vic={parsed['victim']})"
@@ -2023,6 +2093,11 @@ class ChannelWorker(threading.Thread):
                     icon_vote=icon_vote,
                     read_count=read_count,
                     pair_verdict=pair_verdict,
+                    first_seen=first_seen,
+                    line_top=line_top,
+                    line_top_last=line_top_last,
+                    line_top_min=line_top_min,
+                    line_top_max=line_top_max,
                 )
             except Exception as e:
                 print(f"[{self.streamer}] DB write error: {e}")

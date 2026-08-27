@@ -67,11 +67,13 @@ key = "boutwork <gun_icon> arcticfox20023"
 tr = {key: V("gggkggg", base=3000.0)}
 out = ocr.flush_old_events(tr, now=3000.0 + 100, event_crops=None, streamer="TestS")
 check("flush emitted exactly one event", len(out) == 1)
-check("phantom-flip track emitted as Knock (no kill marker)", not has_kill_marker(out[0][1]))
-# Sustained kill track -> Kill
+check("phantom-flip track emitted with NO glyph marker", not has_kill_marker(out[0][1]))
+# Sustained glyph track -> keeps the glyph marker.
+# These assert the emitted MARKER, not event_type -- markers are polarity-agnostic, which is why
+# this file survived the 2026-08-27 flip untouched. Post-flip a retained glyph means Knock.
 tr2 = {key: V("gkkkkk", base=4000.0)}
 out2 = ocr.flush_old_events(tr2, now=4000.0 + 100, event_crops=None, streamer="TestS")
-check("sustained-kill track emitted as Kill", has_kill_marker(out2[0][1]))
+check("sustained-glyph track keeps the glyph marker", has_kill_marker(out2[0][1]))
 
 print("== Layer 2: STICKY_CHAIN_MERGE_TYPES merges kill+knock into one chain ==")
 def ins(db, et):

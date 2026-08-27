@@ -407,6 +407,27 @@ SAME_FRAME_MERGE_GUARD = True
 # ~1 row per distinct garble). See db_log._distinct_default_name_victim.
 SAME_VICTIM_GUARD = False
 
+# ---- Line identity: screen position + first appearance (bead 8a8) ----------------------------
+# Nothing in the pipeline could tell "a genuinely NEW killfeed line appeared" from "the same line
+# was read again": event_tracker stores only (time, text), and events.timestamp is the track's
+# LAST-seen time at flush, so both cases look identical. That is why the user's 8-second repeat
+# rule ("a second line for the same pair within 8s is the finish") measured as pure noise -- the
+# true-finish marker shape occurred on 44.6% of victims who were NEVER finished vs 43.0% of those
+# who were, and backwards marker transitions were as common as forwards ones. What the window was
+# actually picking up is marker flicker on ONE line.
+#
+# The missing primitive is position. Apex lists the killfeed newest-at-TOP and pushes existing rows
+# DOWN, so for one physical line the region top is NON-DECREASING over its life. That gives three
+# threshold-free tests once the data exists: a re-read keeps its slot; a new line appears ABOVE a
+# still-live one; and top_min < top_first is proof the tracker merged two different lines.
+#
+# This stage only RECORDS. It changes no classification, no track identity, no row count and no
+# read_count -- replay_tracker --compare must print IDENTICAL. The rule that consumes it lands
+# separately, with its own enable flag, once there is data to test it against.
+LINE_POSITION_TRACK = True   # carry per-track position + first-seen to the flush and persist them
+LINE_POSITION_LOG   = True   # ANOMALY-ONLY: log merged tracks (top_min < top_first). Gated like the
+                             # icon-vote log so it costs a few lines per worker-hour, not per flush.
+
 SAVE_INTERVAL = 30  # Save database every 30 seconds
 STREAMER_CHECK_INTERVAL = 60  # Check streamer name every 60 seconds
 

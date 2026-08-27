@@ -230,6 +230,27 @@ CREATE TABLE IF NOT EXISTS events (
     -- PAIR_VERDICT_ENABLED is False so its agreement with event_type can be measured before it is
     -- ever allowed to decide one.
     pair_verdict     TEXT    NOT NULL DEFAULT '',
+    -- Line identity (bead 8a8). events.timestamp is the track's LAST-seen time at flush;
+    -- first_seen is when the track OPENED (same "%Y-%m-%d %H:%M:%S" local format, so the two join,
+    -- and timestamp - first_seen is the line's on-screen lifetime). line_top is the killfeed
+    -- region's top in FRAME PIXELS at first sight, line_top_last at last sight, with min/max over
+    -- the track's life.
+    --
+    -- Why position: Apex lists the feed newest-at-TOP and pushes existing rows DOWN, so a single
+    -- physical line's top is NON-DECREASING. Therefore line_top_min < line_top is threshold-free
+    -- proof that the tracker merged two DIFFERENT lines into one track, and a row that opened
+    -- ABOVE a still-live row for the same players is a genuinely new line rather than a re-read.
+    -- Without this, those two cases are indistinguishable (measured: an 8s repeat rule scored
+    -- 44.6% vs 43.0% against the bleed-out control, i.e. nothing).
+    --
+    -- Tops are frame-absolute and NOT comparable across a mid-session resolution change or a
+    -- spectate zone shift. NULL means the event predates this column or was written with
+    -- LINE_POSITION_TRACK off.
+    first_seen       TEXT    NOT NULL DEFAULT '',
+    line_top         INTEGER,
+    line_top_last    INTEGER,
+    line_top_min     INTEGER,
+    line_top_max     INTEGER,
     created_at       INTEGER DEFAULT (strftime('%s','now'))
 );
 
@@ -280,9 +301,23 @@ _INSERT = """
 INSERT INTO events
     (streamer, timestamp, raw_text, canonical, event_type,
      attacker, victim, attacker_conf, victim_conf,
-     source, gemini_corrected, crop_filename, icon_vote, read_count, pair_verdict)
+     source, gemini_corrected, crop_filename, icon_vote, read_count, pair_verdict,
+     first_seen, line_top, line_top_last, line_top_min, line_top_max)
 VALUES
-    (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+"""
+
+# _import_csv builds its own rows and MUST NOT reuse _INSERT: legacy CSV has none of the audit
+# columns, and silently padding it to _INSERT's arity is how it broke last time (it was left at 14
+# values when pair_verdict made _INSERT 15, raising ProgrammingError on any import). Explicit and
+# separate, so widening _INSERT can never desync it again.
+_INSERT_CSV = """
+INSERT INTO events
+    (streamer, timestamp, raw_text, canonical, event_type,
+     attacker, victim, attacker_conf, victim_conf,
+     source, gemini_corrected, crop_filename, icon_vote, read_count)
+VALUES
+    (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 """
 
 
@@ -296,6 +331,13 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE events ADD COLUMN read_count INTEGER NOT NULL DEFAULT 1")
     if "pair_verdict" not in cols:
         conn.execute("ALTER TABLE events ADD COLUMN pair_verdict TEXT NOT NULL DEFAULT ''")
+    # Line identity (bead 8a8). ALTER ... ADD COLUMN is an O(1) metadata change in SQLite -- no
+    # table rewrite -- so this is safe to run against the live multi-GB DB while workers write.
+    if "first_seen" not in cols:
+        conn.execute("ALTER TABLE events ADD COLUMN first_seen TEXT NOT NULL DEFAULT ''")
+    for _c in ("line_top", "line_top_last", "line_top_min", "line_top_max"):
+        if _c not in cols:
+            conn.execute(f"ALTER TABLE events ADD COLUMN {_c} INTEGER")
     # match_boundaries.placement (bead: observed placement) -- table predates the column on live DBs.
     mb = {r[1] for r in conn.execute("PRAGMA table_info(match_boundaries)")}
     if mb and "placement" not in mb:
@@ -394,10 +436,36 @@ def _import_csv(db_path: Path, csv_path: Path) -> int:
 
     with _write_lock:
         conn = _get_write_conn(db_path)
-        conn.executemany(_INSERT, rows)
+        conn.executemany(_INSERT_CSV, rows)
         conn.commit()
 
     return len(rows)
+
+
+def _fold_line_position(conn, row_id, line_top_last, line_top_min, line_top_max) -> None:
+    """Widen a kept row's observed position span with a suppressed re-emission's (bead 8a8).
+
+    insert_event returns early on both suppression paths, BEFORE the INSERT, so insert-only columns
+    would be blind on exactly the population this data exists to characterise -- the re-emissions.
+
+    Widen-only, and deliberately never touches first_seen: the kept row is the earlier one, so its
+    first_seen is already the earliest. If two genuinely DIFFERENT lines were folded together, the
+    kept row's span becomes visibly implausible -- that is the signal, not a bug.
+
+    SQLite has no GREATEST/LEAST; scalar 2-arg MIN/MAX is the correct form here (the aggregate
+    forms take one argument).
+    """
+    if line_top_min is None and line_top_max is None and line_top_last is None:
+        return
+    conn.execute(
+        "UPDATE events SET "
+        "  line_top_last = COALESCE(?, line_top_last), "
+        "  line_top_min  = CASE WHEN line_top_min IS NULL THEN ? "
+        "                       ELSE MIN(line_top_min, COALESCE(?, line_top_min)) END, "
+        "  line_top_max  = CASE WHEN line_top_max IS NULL THEN ? "
+        "                       ELSE MAX(line_top_max, COALESCE(?, line_top_max)) END "
+        "WHERE id = ?",
+        (line_top_last, line_top_min, line_top_min, line_top_max, line_top_max, row_id))
 
 
 def insert_event(
@@ -416,6 +484,11 @@ def insert_event(
     icon_vote: str = "",
     read_count: int = 1,
     pair_verdict: str = "",
+    first_seen: str = "",
+    line_top: Optional[int] = None,
+    line_top_last: Optional[int] = None,
+    line_top_min: Optional[int] = None,
+    line_top_max: Optional[int] = None,
     db_path: Optional[Path] = None,
 ) -> int:
     """Thread-safe insert. Returns the new row id (or the existing row's id if this is a
@@ -451,6 +524,7 @@ def insert_event(
                     conn.execute("UPDATE events SET pair_verdict = ? "
                                  "WHERE id = ? AND pair_verdict = ''",
                                  (pair_verdict, existing["id"]))
+                _fold_line_position(conn, existing["id"], line_top_last, line_top_min, line_top_max)
                 conn.execute("UPDATE events SET read_count = read_count + ? WHERE id = ?",
                              (read_count, existing["id"]))
                 conn.commit()
@@ -527,6 +601,7 @@ def insert_event(
                     conn.execute("UPDATE events SET pair_verdict = ? "
                                  "WHERE id = ? AND pair_verdict = ''",
                                  (pair_verdict, match["id"]))
+                _fold_line_position(conn, match["id"], line_top_last, line_top_min, line_top_max)
                 conn.execute("UPDATE events SET read_count = read_count + ? WHERE id = ?",
                              (read_count, match["id"]))
                 conn.commit()
@@ -539,7 +614,8 @@ def insert_event(
         cursor = conn.execute(_INSERT, (
             streamer, timestamp, raw_text, canonical, event_type,
             attacker, victim, attacker_conf, victim_conf,
-            source, gemini_corrected, crop_filename, icon_vote, read_count, pair_verdict
+            source, gemini_corrected, crop_filename, icon_vote, read_count, pair_verdict,
+            first_seen, line_top, line_top_last, line_top_min, line_top_max
         ))
         conn.commit()
         if active_cluster is not None:
