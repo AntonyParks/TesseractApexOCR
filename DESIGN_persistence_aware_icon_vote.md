@@ -1,5 +1,30 @@
 # Design: Persistence-Aware Icon Vote (kill/knock)
 
+> ## ⚠️ POLARITY RETRACTION (2026-08-27, commit e5298f5) — READ BEFORE ACTING ON THIS DOC
+>
+> Everything below assumes **red glyph = elimination**. That is **backwards**. The glyph is a red
+> **down-arrow** and it marks a **KNOCK**; there is no skull. Proven from game mechanics with no
+> labels involved (`tools/golden/bleedout_polarity.py`): a player who bleeds out was knocked and
+> never finished, so the earlier line for that victim is a knock by definition — 782 such rows carry
+> the glyph 63.3% of the time against a 33.1% base rate, with a matched control at 29.5%.
+>
+> **What this breaks in the design below.** Its core rule — "a true elimination shows a SUSTAINED run
+> of kill-icon reads, a false positive is sparse and isolated" — now reads as a statement about
+> KNOCKS. The persistence logic itself is still sound (a real glyph persists; a detector false
+> positive flickers), but every label attached to it is inverted.
+>
+> **`ICON_VOTE_ENABLED` is therefore NOT safe to flip on without a polarity pass over this document
+> and `ocr._icon_vote`.** It is log-only today and was deliberately left unchanged by the flip,
+> because it emits MARKER classes, which are polarity-agnostic — only their interpretation as event
+> types moved.
+>
+> Also note the cost asymmetry inverted: a detector MISS now types the line Kill and feeds ELO, while
+> a FALSE POSITIVE is harmless. This doc optimises for suppressing false positives, which is now the
+> cheap error. See the `glyph-recall-is-the-lever` note in beads.
+>
+> Retained unedited below as the historical design record.
+
+
 > **Tracking moved to Beads (2026-07-10).** Actionable rollout is beads issue
 > **`TesseractApexOCR-1t4`** — currently **blocked by** `TesseractApexOCR-1gn` (name canonicalization),
 > matching the calibration verdict below. This file remains the design reference; track status via

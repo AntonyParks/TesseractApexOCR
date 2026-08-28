@@ -4,7 +4,8 @@ timeline to locate the game inside the read. The fast parse/collapse pass (_vod_
 iterates over reads.jsonl in seconds without re-OCR.
 
 Reuses the real per-frame path (detect_killfeed_from_frame -> preprocess_for_easyocr ->
-ocr_with_easyocr with color for skull). Video-PTS gated (offline-correct sampling).
+ocr_with_easyocr with color for the red glyph -- which marks a KNOCK, not a kill; see
+config.KNOCK_KILL_DISTINCTION). Video-PTS gated (offline-correct sampling).
 
 Usage: python _vod_capture.py <vod_url> <offset> <duration_sec>
 """

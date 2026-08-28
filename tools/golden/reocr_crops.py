@@ -1,5 +1,5 @@
 """Fast OCR-fix validation loop: re-run the read pipeline on the SAVED color crops (no VOD
-re-decode) so an OCR/skull/marker change can be re-scored in minutes. Overwrites vod_capture/
+re-decode) so an OCR/glyph/marker change can be re-scored in minutes. Overwrites vod_capture/
 reads.jsonl (original backed up to reads.jsonl.orig once). Then run _vod_parse.py + _score_ocr.py.
 """
 import os, glob, json, re, shutil

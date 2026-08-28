@@ -485,7 +485,8 @@ def detect_matches_from_db(
         """, _since_arg
     ).fetchall()
 
-    # Cross-TYPE duplicate collapse (2026-08-21): a 'Kill' line (skull icon) and a 'BleedOut'
+    # Cross-TYPE duplicate collapse (2026-08-21): a 'Kill' line (NO red glyph -- the glyph marks a
+    # KNOCK, polarity corrected 2026-08-27) and a 'BleedOut'
     # line (literal [Bleed Out] text) for the SAME victim within seconds are one death -- a
     # bleed-out and a finish are mutually exclusive ends of one knock. Text-canonical dedup in
     # db_log can never merge them (different canonical texts) and the cadence sticky-chain only
