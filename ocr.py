@@ -1776,9 +1776,34 @@ class ChannelWorker(threading.Thread):
                         # higher-scoring line does NOT fall back to find_recent_match -- that would
                         # rediscover the very track just claimed and undo the guard. It opens its own
                         # track instead, which is correct: it is a different event.
+                        #
+                        # ...but the obvious fallback key -- the line's OWN TEXT -- collides for the
+                        # exact case this guard exists for. A knock and its finish read IDENTICALLY
+                        # when the detector gives both rows the same marker (it misses the glyph on
+                        # ~40% of knocks), so both lines fall through to the same key and merge right
+                        # back into one track. Measured before the fix: guard ON still produced ONE
+                        # track for an identical-text pair, i.e. a no-op for same-marker pairs, which
+                        # is why pair coverage sat at ~4% -- verdicts appeared only where the marker
+                        # already differed, i.e. where the icon was already working.
+                        #
+                        # So disambiguate against keys ALREADY TAKEN THIS FRAME. Deliberately narrow:
+                        # it does not consider live tracks nobody claimed, to keep every other path
+                        # byte-identical. The suffix is a ZERO-WIDTH SPACE, invisible if ever printed
+                        # and cheap for SequenceMatcher (one char on a ~40-char key moves the ratio
+                        # by ~2%, far inside the 0.75 join threshold), and it sits at the END so
+                        # _gap_marker_class still sees the marker token. The key is a tracker
+                        # IDENTITY only -- emitted text comes from pick_best_variant over variants --
+                        # so the suffix never reaches raw_text or the DB.
+                        _used = set(_claimed)
                         for _li, _tp, _tx, _si, _cf in frame_lines:
-                            if _li not in _assign:
-                                _assign[_li] = _tx
+                            if _li in _assign:
+                                continue
+                            _key, _n = _tx, 0
+                            while _key in _used:
+                                _n += 1
+                                _key = _tx + (chr(0x200B) * _n)
+                            _assign[_li] = _key
+                            _used.add(_key)
 
                     for line_idx, region_top, text, saving_img, crop_filename in frame_lines:
                         canonical_text = _assign.get(line_idx)

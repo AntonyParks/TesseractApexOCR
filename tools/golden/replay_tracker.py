@@ -114,6 +114,21 @@ def replay(reads, collect_frames: bool, merge_guard: bool = False):
                     continue
                 assign[i] = k
                 claimed.add(k)
+            # Mirror of production's fallback (ocr.py): a line whose best track was claimed opens
+            # its OWN track, but the key must not collide with one already taken this frame --
+            # otherwise two IDENTICAL-text lines merge straight back together, which is the exact
+            # case the guard exists for.
+            used = set(claimed)
+            for i, r in enumerate(frame):
+                if i in assign:
+                    continue
+                t = r.get("text") or ""
+                k, n = t, 0
+                while k in used:
+                    n += 1
+                    k = t + (chr(0x200B) * n)
+                assign[i] = k
+                used.add(k)
             for i, r in enumerate(frame):
                 text = r.get("text") or ""
                 key = assign.get(i, text)

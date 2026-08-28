@@ -415,6 +415,19 @@ PAIR_VERDICT_ENABLED = True   # APPLY the verdict to event_type
 # guaranteed rather than evidence. Blast radius measured on the golden game: 281 tracks -> 294 with
 # all 1110 reads still accounted for; of 19 new tracks 15 are ShieldBroken banners, 3 are real
 # killfeed lines previously absorbed into a neighbour's track (the bug), 1 other.
+#
+# FALLBACK COLLISION FIXED 2026-08-28. As first shipped the guard was a NO-OP for the very case it
+# was built for. A line whose best track was claimed opens its own track keyed by its OWN TEXT -- so
+# two IDENTICAL-text lines in one frame (a knock and its finish, which read the same whenever the
+# detector gives both rows the same marker, i.e. on the ~40% of knocks where it misses the glyph)
+# both fell through to the same key and merged straight back. Proven synthetically: guard ON still
+# produced ONE track for an identical-text pair. That is why pair coverage sat at ~4% and why
+# verdicts only ever appeared where the marker already differed -- exactly where the icon was
+# already working, and never where it failed.
+# The fallback now disambiguates against keys already taken THIS FRAME with a zero-width-space
+# suffix (tracker identity only; emitted text comes from pick_best_variant, so it never reaches
+# raw_text or the DB). Re-measured on the golden game: 294 -> 295 tracks, 1110 reads still fully
+# accounted for, nothing lost. The single new track is an identical-text ShieldBroken pair.
 SAME_FRAME_MERGE_GUARD = True
 # Stem-aware multikill guard: when sticky suppression would drop an ELO row, KEEP it if its victim
 # shares a kept victim's alpha-stem but has clearly different digits (a default-name multikill like
