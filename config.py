@@ -379,7 +379,25 @@ STICKY_CHAIN_MERGE_TYPES = False  # Layer 2: key db_log sticky chain by name-pai
 # Same log-then-enable staging as the icon vote above: measure first, flip last.
 PAIR_DETECT_ENABLED  = True   # run the detector (inert while PAIR_VERDICT_ENABLED is False)
 PAIR_VERDICT_LOG     = True   # instrument: log each pair and whether it agrees with the icon label
-PAIR_VERDICT_ENABLED = False  # APPLY the verdict to event_type -- flip only after measurement
+# ENABLED 2026-08-28 at user direction. Measured gate BEFORE flipping: over the 24h since the
+# polarity correction the verdict agreed with the icon-derived label on 90 of 99 rows (91%), up from
+# 3-5% pre-flip, and BOTH orientations now appear (Kill/Kill 46, Knock/Knock 44) where previously
+# only marker-differing pairs could reach the DB at all.
+#
+# Blast radius is small and bounded: coverage is ~4.3% of combat rows and 91% of verdicts already
+# match, so at flip time only 14 of 3,423 combat rows (0.41%) actually change -- 12 Kill->Knock and
+# 2 Knock->Kill. Kill->Knock REMOVES a phantom elimination from ELO; Knock->Kill adds one.
+#
+# CAVEAT KEPT ON THE RECORD, not resolved: the same-frame ORDER rule this applies (upper row is the
+# finish, killfeed_pairs.UPPER_ROW_IS) is still unproven on its own merits -- 1 of 2 on the only
+# golden data with verifiable screen order. The 91% validates the POLARITY correction, which is a
+# different claim. Coverage also remains biased while SAME_FRAME_MERGE_GUARD is a no-op for
+# identical-text pairs (its fallback keys the new track by the line's own text, so same-marker pairs
+# still merge and self-cancel). Fixing that guard is what makes the agreement number honest.
+#
+# REVERT: set back to False and restart ocr.py. Stored pair_verdict values are unaffected either
+# way -- the column is written regardless of this flag, so history stays auditable.
+PAIR_VERDICT_ENABLED = True   # APPLY the verdict to event_type
 
 # Two killfeed lines detected in ONE frame are two different events and must never share a track.
 # find_recent_match keys the tracker on text alone, so a knock and its own finish -- which read
