@@ -975,3 +975,20 @@ WORKER_STALL_RESTART_SECONDS = 120  # Force-restart a worker that is attached to
 # Accumulation is unconditional (a few perf_counter calls per frame); only the PRINT is gated, so
 # turning this off never changes control flow.
 PHASE_TIMING_LOG = True
+
+# ---- Cross-frame kill/knock pairing (source 3; killfeed_pairs.cross_frame_signals) -------------
+# The user's rule from game knowledge: a SECOND killfeed line for the same attacker+victim within
+# ~8s is the finish, because the first was the knock.
+#
+# Scored on events.timestamp this rule was pure noise -- the true-finish marker shape occurred on
+# 44.6% of victims who were NEVER finished vs 43.0% of those who were. events.timestamp is the
+# track's LAST-seen time at flush, so "a second line appeared" and "the same line was read again"
+# were indistinguishable and the window was measuring marker flicker. It becomes testable only now
+# that first_seen (when the track OPENED) and line_top are recorded: the killfeed pushes rows DOWN,
+# so a line opening ABOVE a still-live row for the same players is BY CONSTRUCTION a new line.
+#
+# Shipped LOG-ONLY. Unlike the same-frame source, this one has never been validated against data,
+# and PAIR_VERDICT_ENABLED is now True -- so an unvalidated signal reaching event_evidence would
+# change ELO immediately. Measure the [XPair:...] log rate first, then enable.
+CROSS_FRAME_PAIR_LOG     = True    # log candidate cross-frame pairs; costs nothing, changes nothing
+CROSS_FRAME_PAIR_ENABLED = False   # feed the signal to resolve() -- flip only after measurement

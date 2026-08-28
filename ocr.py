@@ -1805,10 +1805,13 @@ class ChannelWorker(threading.Thread):
                             _assign[_li] = _key
                             _used.add(_key)
 
+                    _opened = []   # tracks that came into existence on THIS frame
                     for line_idx, region_top, text, saving_img, crop_filename in frame_lines:
                         canonical_text = _assign.get(line_idx)
                         if canonical_text is None:
                             canonical_text = find_recent_match(text, event_tracker, now)
+                        if canonical_text not in event_tracker or not event_tracker[canonical_text]:
+                            _opened.append((canonical_text, region_top))
                         event_tracker[canonical_text].append((now, text))
 
                         existing_crop, existing_fn = event_crops.get(canonical_text, (None, ""))
@@ -1824,6 +1827,35 @@ class ChannelWorker(threading.Thread):
                             except Exception as _e:
                                 print(f"[{self.streamer}] line-position note failed: "
                                       f"{type(_e).__name__}: {_e}")
+
+                    # CROSS-FRAME PAIR (source 3). A second line for the same attacker+victim
+                    # within ~8s is the finish; the first was the knock. Runs only for tracks that
+                    # OPENED this frame, against tracks still live, so it is a few comparisons per
+                    # frame at most. Needs first-appearance time and screen position -- which is
+                    # exactly why it could not be built before those were recorded, and why the
+                    # timestamp-only version of this rule measured pure noise.
+                    if (CROSS_FRAME_PAIR_ENABLED or CROSS_FRAME_PAIR_LOG) and _opened:
+                        try:
+                            _live = [killfeed_pairs.TrackView(key=_k, text=_k,
+                                                              first_seen=_p["first"],
+                                                              top=_p["top_last"])
+                                     for _k, _p in event_pos.items()]
+                            for _nk, _ntop in _opened:
+                                _sigs = killfeed_pairs.cross_frame_signals(
+                                    killfeed_pairs.TrackView(key=_nk, text=_nk, first_seen=now,
+                                                             top=_ntop), _live)
+                                if not _sigs:
+                                    continue
+                                if CROSS_FRAME_PAIR_LOG:
+                                    print(f"[XPair:{self.streamer}] "
+                                          f"'{_nk[:38]}' -> {killfeed_pairs.LATER_IS_KILL}"
+                                          + ("" if CROSS_FRAME_PAIR_ENABLED else " (log-only)"))
+                                if CROSS_FRAME_PAIR_ENABLED:
+                                    for _k, _sig in _sigs.items():
+                                        event_evidence.setdefault(_k, []).append(_sig)
+                        except Exception as _e:
+                            print(f"[{self.streamer}] cross-frame pair failed: "
+                                  f"{type(_e).__name__}: {_e}")
 
                     completed = flush_old_events(event_tracker, now, event_crops, self.streamer,
                                                  event_evidence, event_pos)

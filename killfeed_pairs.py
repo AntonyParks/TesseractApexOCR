@@ -132,7 +132,43 @@ class PairVerdict:
 
 
 # Strongest first. A source lower in this list never overrides one above it.
-PRECEDENCE = ("same_frame_pair", "cross_frame_pair", "bleedout_backfill", "squad_wipe")
+#
+# REORDERED 2026-08-28: bleedout_backfill now outranks cross_frame_pair, per the user's stated
+# confidence ranking and on the merits. The two are not the same kind of evidence:
+#
+#   same_frame_pair    both rows of one event visible in ONE frame. Resolution, bitrate, UI scale
+#                      and weapon width are held constant BY CONSTRUCTION, so the comparison is
+#                      relative and needs no threshold. Highest precision.
+#   bleedout_backfill  MECHANICALLY CERTAIN, not inferential: a player who bleeds out was knocked
+#                      and never finished, so the earlier line for that victim IS a knock by
+#                      definition. This is the mechanic that settled the whole polarity question
+#                      (782 rows, 63.3% vs a 33.1% base rate, matched control 29.5%). It reads
+#                      literal "[Bleed Out]" text, so it shares NO machinery with the glyph
+#                      detector or with row order and cannot be contaminated by either.
+#   cross_frame_pair   the same event seen as two lines across DIFFERENT frames. Weaker because
+#                      once the feed scrolls, "higher on screen" no longer implies "later", so it
+#                      must decide by FIRST-APPEARANCE time and screen position rather than by
+#                      order alone -- both of which are recovered signals, not constants.
+#   squad_wipe         arithmetic from the squads-left counter. Coarsest.
+PRECEDENCE = ("same_frame_pair", "bleedout_backfill", "cross_frame_pair", "squad_wipe")
+
+# Cross-frame rule (source 3). A knock and its finish are seconds apart, so a SECOND line for the
+# same attacker+victim appearing within this window is the finish. 8s is the user's figure from
+# game knowledge. The MINIMUM matters as much as the maximum: sub-2s repeats are duplicate READS of
+# one line, not a finish (measured: 32% of repeat pairs are <2s).
+#
+# WHY THIS FAILED BEFORE AND WHY IT CAN WORK NOW. Scored on events.timestamp the rule was pure
+# noise -- the true-finish marker shape occurred on 44.6% of victims who were NEVER finished vs
+# 43.0% of those who were. events.timestamp is the track's LAST-seen time at flush, so "appeared
+# again" and "was still being read" were indistinguishable and the window measured marker flicker.
+# first_seen (persisted 2026-08-27) is when the track OPENED, which is the quantity the rule
+# actually needs, and line_top adds the physical check: the killfeed pushes rows DOWN, so a line
+# that opens ABOVE a still-live row for the same players is a genuinely NEW line rather than a
+# re-read of the old one.
+CROSS_FRAME_MIN_SECONDS = 2.0
+CROSS_FRAME_MAX_SECONDS = 8.0
+LATER_IS_KILL = "Kill"      # the second line to appear is the finish
+EARLIER_IS_KNOCK = "Knock"  # the first was the knock it finishes
 
 
 def names_of(text: str) -> tuple[str, str] | None:
@@ -241,3 +277,66 @@ class PairTracker:
         cutoff = t - self.window_seconds
         self._frames = [(ft, fl) for ft, fl in self._frames if ft >= cutoff]
         return find_pairs(self._frames[-1][1])
+
+
+@dataclass(frozen=True)
+class TrackView:
+    """The minimum a live event track exposes for cross-frame pairing.
+
+    Deliberately not the track itself: this module is a leaf and must never import ocr. The caller
+    projects its tracker into these, so the rule stays pure and unit-testable.
+    """
+    key: object          # tracker identity (production: canonical_text)
+    text: str            # representative text, for name extraction
+    first_seen: float    # when the track OPENED -- NOT last-seen; the whole rule depends on this
+    top: float           # screen position (frame px); smaller = higher on screen
+
+
+def cross_frame_signals(new: TrackView, live) -> dict:
+    """{track key -> Signal} when `new` is the FINISH of an earlier still-tracked knock, else {}.
+
+    THE RULE (user's game knowledge): a second killfeed line for the same attacker+victim within
+    ~8s is the finish, because the first was the knock. Three gates, all necessary:
+
+      1. NAMES match at PAIR_NAME_SIM -- same event, not two different fights.
+      2. FIRST-APPEARANCE gap inside [CROSS_FRAME_MIN_SECONDS, CROSS_FRAME_MAX_SECONDS]. The
+         minimum is what makes this different from the version that failed: below ~2s a "repeat"
+         is a duplicate READ of one line, not a finish.
+      3. The new line opens ABOVE the older one (`new.top < cand.top`). This is the physical check
+         the earlier attempt had no way to make. Apex pushes existing rows DOWN as new ones arrive,
+         so a row appearing above a still-live row is BY CONSTRUCTION a newer line -- which
+         separates "a second line appeared" from "the same line was read again", the exact
+         confusion that made an 8-second window measure marker flicker (44.6% vs 43.0%, i.e.
+         nothing) when it was scored on timestamps alone.
+
+    Ties break on name similarity first, then on the smaller time gap.
+    """
+    n_names = names_of(new.text)
+    if n_names is None:
+        return {}
+    best, best_score = None, None
+    for cand in live:
+        if cand.key == new.key:
+            continue
+        c_names = names_of(cand.text)
+        if c_names is None:
+            continue
+        dt = new.first_seen - cand.first_seen
+        if not (CROSS_FRAME_MIN_SECONDS <= dt <= CROSS_FRAME_MAX_SECONDS):
+            continue
+        if not (new.top < cand.top):
+            continue
+        sim = min(_sim(n_names[0], c_names[0]), _sim(n_names[1], c_names[1]))
+        if sim < PAIR_NAME_SIM:
+            continue
+        score = (sim, -dt)
+        if best_score is None or score > best_score:
+            best, best_score = cand, score
+    if best is None:
+        return {}
+    meta = {"sim": round(best_score[0], 3), "dt": round(new.first_seen - best.first_seen, 2),
+            "new_top": new.top, "prev_top": best.top}
+    return {
+        new.key: Signal("cross_frame_pair", LATER_IS_KILL, 0.8, dict(meta, row="later")),
+        best.key: Signal("cross_frame_pair", EARLIER_IS_KNOCK, 0.8, dict(meta, row="earlier")),
+    }
