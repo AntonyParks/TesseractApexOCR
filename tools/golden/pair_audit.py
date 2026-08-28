@@ -24,6 +24,7 @@ Three things it reports, the last of which is the interesting one:
 """
 import argparse
 import os
+import re
 import sqlite3
 import sys
 from collections import Counter, defaultdict
@@ -36,6 +37,7 @@ if _REPO not in sys.path:
 os.chdir(_REPO)
 
 DB = os.path.join(_REPO, "killfeed.db")
+POLARITY_FLIP = "2026-08-27 00:17:47"   # commit e5298f5; before this the labels were inverted
 PAIR_WINDOW_SECONDS = 30.0     # a knock and its finish are seconds apart, never minutes
 
 
@@ -60,7 +62,7 @@ def main():
         where += " AND timestamp >= ?"
         params.append(args.since)
     rows = conn.execute(
-        f"SELECT id, streamer, timestamp, event_type, pair_verdict, icon_vote, "
+        f"SELECT id, streamer, timestamp, event_type, pair_verdict, icon_vote, raw_text, "
         f"attacker, victim, read_count FROM events {where} ORDER BY timestamp", params).fetchall()
     conn.close()
 
@@ -74,28 +76,63 @@ def main():
         print("\nno verdicts yet -- pairs need both rows visible and read in one frame.")
         return 0
 
-    print("\n=== AGREEMENT with the icon-derived event_type ===")
-    agree = Counter((r["event_type"], r["pair_verdict"]) for r in verdicted)
+    print("")
+    print("=== AGREEMENT with the ICON-derived label (rebuilt from raw_text, NOT event_type) ===")
+    # Rebuilt from raw_text, NEVER read from event_type. Once PAIR_VERDICT_ENABLED is True,
+    # _write_events SETS event_type FROM pair_verdict, so comparing those two compares a value with
+    # itself and trends to 100% for a trivial reason. raw_text stores the OCR line verbatim,
+    # markers included, and no override rewrites it -- so the icon channel is recoverable from it.
+    #
+    # NOT icon_vote, which looks like the obvious column and is wrong: it holds the persistence
+    # VOTE (ocr._icon_vote), which needs ICON_KILL_MIN_RUN=3 sustained glyph reads before it will
+    # say 'kill'. About 70% of events are read exactly once, so it defaults to 'gun' on most rows
+    # and understates the glyph badly -- scoring against it reported 59% where the true icon
+    # channel reports 91%.
+    #
+    # Same LAST-icon rule parsers.py types from, and the CURRENT polarity (corrected 2026-08-27):
+    # glyph => Knock. Rows before that boundary carry the opposite event_type for the same marker,
+    # which is why --since matters; see the warning below.
+    _ICONS_RE = re.compile(r"<\s*(kill|gun)[_\s]*icon\s*>|\b(kill|gun)icon\b")
+
+    def _icon_label(r):
+        icons = _ICONS_RE.findall((r["raw_text"] or "").lower())
+        last = next((a or b for a, b in reversed(icons)), None)
+        return "Knock" if last == "kill" else ("Kill" if last == "gun" else None)
+
+    scored = [r for r in verdicted if _icon_label(r) is not None]
+    unscored = len(verdicted) - len(scored)
+    if args.since and args.since < POLARITY_FLIP:
+        print(f"  !! --since ({args.since}) predates the polarity flip ({POLARITY_FLIP}).")
+        print("     Rows before it were labelled under the inverted mapping, so this comparison")
+        print("     mixes two eras and is NOT meaningful. Re-run with a later --since.")
+    if not scored:
+        print("  no rows carry an icon_vote marker class -- nothing to score.")
+        return 0
+    agree = Counter((_icon_label(r), r["pair_verdict"]) for r in scored)
     print(f"  {'icon':>6} {'pair':>6}   n")
     for (e, p), n in agree.most_common():
         print(f"  {e:>6} {p:>6} {n:4d}{'' if e == p else '   <- disagree'}")
     same = sum(n for (e, p), n in agree.items() if e == p)
-    print(f"\n  agree {same}/{len(verdicted)} ({100*same/len(verdicted):.0f}%)")
+    print("")
+    print(f"  agree {same}/{len(scored)} ({100*same/len(scored):.0f}%)"
+          + (f"   ({unscored} rows had no marker class, skipped)" if unscored else ""))
     print("""
-  READ THIS BEFORE BELIEVING THE AGREEMENT NUMBER. While SAME_FRAME_MERGE_GUARD is OFF it is
-  SELECTION-BIASED, and near-0% agreement is structurally guaranteed rather than evidence:
+  HOW TO READ THIS. The two channels are independent: the pair verdict comes from ROW ORDER (the
+  killfeed lists newest first, so the upper row is the finish), icon_vote from COLOUR (was the red
+  glyph detected). High agreement means the glyph rides the LOWER row of a pair.
 
-    * two same-frame rows whose icon markers AGREE merge into one track (find_recent_match keys on
-      text, and the only thing separating them is the marker check at ocr.py:481);
-    * both of that pair's signals then land on the SAME track, so resolve() sees Kill and Knock
-      together, calls it a contradiction and abstains -- no verdict is recorded at all;
-    * so the ONLY pairs that reach the database as two rows are the ones whose markers DIFFERED,
-      and for those the verdict must disagree with the icon on both rows by construction.
+  That alone is SYMMETRIC -- it would look identical if BOTH the order rule and the polarity were
+  inverted -- so it cannot anchor either on its own. What anchors polarity is the bleed-out
+  mechanic (tools/golden/bleedout_polarity.py), which needs no ordering assumption at all. GIVEN
+  that anchor, high agreement here DOES support the order rule: glyph => knock, glyph rides the
+  lower row, therefore the upper row is the finish.
 
-  The agreement figure therefore measures nothing until the merge guard is on. Turn on
-  SAME_FRAME_MERGE_GUARD first; then same-marker pairs stay separate, get their own verdicts, and
-  this number becomes an honest measurement.""")
-
+  STILL BIASED, though not in a way that flips the sign: coverage is only ~4% of combat rows.
+  Same-frame rows with the SAME marker have identical text and still collapse into one track --
+  SAME_FRAME_MERGE_GUARD's fallback keys the new track by the line's OWN TEXT, so it is a no-op for
+  exactly that case -- and resolve() then abstains on the contradiction. The censored pairs are the
+  ones where the detector MISSED the glyph, so the verdict is present where the icon already works
+  and absent where it fails. Fixing that guard is what widens this to the informative cases.""")
     print("\n=== ORIENTATION: is the Kill row the LATER of its pair? ===")
     print("  (timestamps only -- shares no machinery with the geometry or the colour test)")
     by_pair = defaultdict(list)
