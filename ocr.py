@@ -46,6 +46,27 @@ from parsers import parse_killfeed_line
 _easyocr_reader = None
 _easyocr_lock = threading.Lock()
 
+# Real readtext accounting (bead: throughput holes). The wrapper-level phase timers dilute ms/call
+# with internal-throttle early returns (endscreen/gamestate throttle INSIDE the callee, squads at
+# the call site), so cross-phase per-call comparison was unsound. This counts actual readtext
+# invocations, their input megapixels and seconds, attributed to a caller-set label. THREAD-LOCAL:
+# each ChannelWorker thread accumulates and drains its own stats in its own 60s print -- no lock,
+# no cross-thread races. Callers set _ocr_tl.phase right before OCR work; unlabeled work (rank
+# gate, calibration) lands in 'other'.
+_ocr_tl = threading.local()
+
+
+def _ocr_account(phase_default: str, px: float, sec: float):
+    """Accumulate one readtext call into this thread's per-phase stats."""
+    ph = getattr(_ocr_tl, 'phase', phase_default)
+    stats = getattr(_ocr_tl, 'stats', None)
+    if stats is None:
+        stats = _ocr_tl.stats = defaultdict(lambda: [0, 0.0, 0.0])   # phase -> [n, Mpx, sec]
+    s = stats[ph]
+    s[0] += 1
+    s[1] += px / 1e6
+    s[2] += sec
+
 
 def _get_easyocr_reader():
     """Return the shared EasyOCR Reader, creating it on first call."""
@@ -97,16 +118,25 @@ def _get_easyocr_reader():
 # Preprocessing
 # ---------------------------------------------------------------------------
 
-def preprocess_for_easyocr(img, stretch_x: float = 1.0, stretch_y: float = 1.0):
-    """Simple inverted grayscale preprocessing optimized for EasyOCR."""
+def preprocess_for_easyocr(img, stretch_x: float = 1.0, stretch_y: float = 1.0, scale: int = 2):
+    """Simple inverted grayscale preprocessing optimized for EasyOCR.
+
+    scale: upscale factor before OCR. The default 2x is calibrated for ~14px killfeed text and
+    must stay for the killfeed path. HUD banner text (squads counter, end-screen tabs, begin/lobby
+    screens) is already large -- those callers pass HUD_OCR_SCALE (config) so they don't pay 4x the
+    pixels for text that doesn't need it (bead: HUD upscale, 61% of loop wall).
+    NOTE: stretch_x/stretch_y are accepted but UNUSED here (only preprocess() uses them) -- a
+    separate latent bug, tracked in beads; do not overload them for scaling.
+    """
     if img.shape[2] == 4:
         bgr = cv2.cvtColor(img, cv2.COLOR_BGRA2BGR)
     else:
         bgr = img.copy()
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
     inverted = cv2.bitwise_not(gray)
-    upscaled = cv2.resize(inverted, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
-    padded = cv2.copyMakeBorder(upscaled, 15, 15, 15, 15, cv2.BORDER_CONSTANT, value=255)
+    if scale != 1:
+        inverted = cv2.resize(inverted, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    padded = cv2.copyMakeBorder(inverted, 15, 15, 15, 15, cv2.BORDER_CONSTANT, value=255)
     return padded, 0, []
 
 
@@ -339,7 +369,10 @@ def ocr_with_easyocr(processed_img, color_img=None):
     """
     reader = _get_easyocr_reader()
     # detail=1 returns (bbox, text, confidence) per word
+    _rt0 = time.perf_counter()
     results = reader.readtext(processed_img, detail=1, paragraph=False)
+    _ocr_account('other', float(processed_img.shape[0]) * processed_img.shape[1],
+                 time.perf_counter() - _rt0)
     if not results:
         return ""
 
@@ -837,6 +870,15 @@ class ChannelWorker(threading.Thread):
         # that gate is in another method; run()'s stats print drains it. Previously the single
         # largest identified per-event loss with no counter anywhere.
         self._dropped_parse: int = 0
+        # write-phase attribution (bead: throughput holes). 'write' was ONE timer over three
+        # unrelated mechanisms; these split it. INSTANCE dicts for the same reason as
+        # _dropped_parse: the timed code is in _write_events, run()'s stats print drains them.
+        #   write.lockwait -- blocked acquiring the worker-shared db_lock
+        #   write.parse    -- parse_killfeed_line itself (fuzzy name matching, under db_lock)
+        #   write.pairs    -- killfeed_pairs.resolve
+        #   write.db       -- db_log.insert_event (module _write_lock + sqlite + sticky chains)
+        self._wr_phase = defaultdict(float)
+        self._wr_phase_n = defaultdict(int)
         self._squads_lowres_logged: bool = False   # one-time notice when a sub-900p stream is skipped
         # Observed match-boundary detection (bead 0ef). When read_squads_left returns None (between
         # matches) we run detect_game_state on the same frame to catch the pre-drop 'begin' screen,
@@ -1204,6 +1246,9 @@ class ChannelWorker(threading.Thread):
                     if self._stop.is_set():
                         break
 
+                    # Reset the readtext-attribution label each frame so OCR from unlabeled paths
+                    # (zone recalibration etc.) lands in 'other' instead of the previous label.
+                    _ocr_tl.phase = 'other'
                     now = time.time()
                     # Pipe-health heartbeat: stamped on EVERY decoded frame, deliberately BEFORE the
                     # FRAME_PROCESS_INTERVAL gate below, so it measures whether the stream is still
@@ -1267,6 +1312,7 @@ class ChannelWorker(threading.Thread):
                     # death-spectate (squads counter readable), which is exactly when the squads-gated
                     # begin/end path is skipped. Self-throttled to GAME_STATE_END_INTERVAL_SECONDS.
                     if GAME_STATE_TRACK_ENABLED and fh_cur >= GAME_STATE_MIN_FRAME_HEIGHT:
+                        _ocr_tl.phase = 'endscreen'
                         _t0 = time.perf_counter()
                         self._check_end_screen(frame_bgra, now)
                         _phase['endscreen'] += time.perf_counter() - _t0
@@ -1279,15 +1325,21 @@ class ChannelWorker(threading.Thread):
                         if (now < self._endgame_burst_until and not self._won_this_game
                                 and now - self._last_victory_check >= VICTORY_CHECK_INTERVAL_SECONDS):
                             self._last_victory_check = now
+                            _ocr_tl.phase = 'victory'
+                            _t0 = time.perf_counter()
                             try:
                                 _won, _vraw = read_victory_banner(
                                     frame_bgra,
-                                    lambda reg: ocr_with_easyocr(preprocess_for_easyocr(reg)[0]),
+                                    lambda reg: ocr_with_easyocr(preprocess_for_easyocr(reg, scale=HUD_OCR_SCALE)[0]),
                                 )
                             except Exception as _e:
                                 _won, _vraw = False, ""
                                 if os.environ.get("SQUADS_DEBUG"):
                                     print(f"[SqDbg:{self.streamer}] victory check error: {_e}")
+                            # Previously untimed: sat AFTER the endscreen timer closed, hiding a
+                            # 583k-px OCR on a 2s armed-window cadence in accounted-vs-wall slack.
+                            _phase['victory'] += time.perf_counter() - _t0
+                            _phase_n['victory'] += 1
                             if _won:
                                 self._won_this_game = True
                                 print(f"[GameState:{self.streamer}] CHAMPION victory banner -> "
@@ -1330,10 +1382,11 @@ class ChannelWorker(threading.Thread):
                         self._last_squads_read = now
                         _evt_read = self._squads_read_asap
                         self._squads_read_asap = False
+                        _ocr_tl.phase = 'squads'
                         _t0 = time.perf_counter()
                         sq, pl, _raw = read_squads_left(
                             frame_bgra,
-                            lambda reg: ocr_with_easyocr(preprocess_for_easyocr(reg)[0]),
+                            lambda reg: ocr_with_easyocr(preprocess_for_easyocr(reg, scale=HUD_OCR_SCALE)[0]),
                         )
                         _phase['squads'] += time.perf_counter() - _t0
                         _phase_n['squads'] += 1
@@ -1464,6 +1517,7 @@ class ChannelWorker(threading.Thread):
                         elif GAME_STATE_TRACK_ENABLED:
                             # squads HUD absent -> BETWEEN matches (for a >=900p stream). Look for the
                             # pre-drop 'begin' screen (see _process_game_state; self-gated to ~30s).
+                            _ocr_tl.phase = 'gamestate'
                             _t0g = time.perf_counter()
                             self._process_game_state(frame_bgra, now)
                             _phase['gamestate'] += time.perf_counter() - _t0g
@@ -1475,7 +1529,12 @@ class ChannelWorker(threading.Thread):
                         # the screen-text boundary detector anyway. No squads read to tell us in-match
                         # vs between, so it runs every ~30s regardless; harmless during play (returns
                         # 'unknown') and the sustained-unknown latch clear lets the NEXT begin re-fire.
+                        # Timed since 2026-08-28: this sub-900p path was invisible to phase timing.
+                        _ocr_tl.phase = 'gamestate'
+                        _t0g = time.perf_counter()
                         self._process_game_state(frame_bgra, now)
+                        _phase['gamestate'] += time.perf_counter() - _t0g
+                        _phase_n['gamestate'] += 1
 
                     # Re-detect killfeed position on this frame
                     _t0 = time.perf_counter()
@@ -1678,6 +1737,7 @@ class ChannelWorker(threading.Thread):
                             # img = original color crop; enables red-glyph knock/kill
                             # classification of icon gaps (see detect_kill_skull -- the
                             # glyph marks a KNOCK, polarity corrected 2026-08-27).
+                            _ocr_tl.phase = 'killfeed'
                             _t0 = time.perf_counter()
                             text = ocr_with_easyocr(saving_img, color_img=img)
                             _phase['ocr'] += time.perf_counter() - _t0
@@ -1877,12 +1937,31 @@ class ChannelWorker(threading.Thread):
                             _parts = " ".join(
                                 f"{k} {_phase[k]:.1f}s/{_phase_n[k]}"
                                 for k in sorted(_phase, key=lambda k: -_phase[k]) if _phase[k] >= 0.05)
+                            # write.* sub-splits are INSIDE 'write' -- printed for attribution,
+                            # excluded from accounted (they would double-count).
+                            _wsub = " ".join(
+                                f"{k} {self._wr_phase[k]:.1f}s/{self._wr_phase_n[k]}"
+                                for k in sorted(self._wr_phase, key=lambda k: -self._wr_phase[k])
+                                if self._wr_phase[k] >= 0.05)
+                            self._wr_phase.clear()
+                            self._wr_phase_n.clear()
                             _dp = self._dropped_parse
                             self._dropped_parse = 0
                             print(f"[{self.streamer}] Phase {_wall:.0f}s wall | {_parts} | "
-                                  f"accounted {_acct:.1f}s "
+                                  + (f"{_wsub} | " if _wsub else "")
+                                  + f"accounted {_acct:.1f}s "
                                   f"({int(100 * _acct / _wall) if _wall else 0}%) | "
                                   f"dropped noise={_dropped_noise} parse={_dp}")
+                            # Real readtext accounting: actual OCR invocations per phase label,
+                            # undiluted by internal-throttle early returns (this thread's own
+                            # accumulator -- see _ocr_account). n/Mpx/sec per phase.
+                            _rt = getattr(_ocr_tl, 'stats', None)
+                            if _rt:
+                                _rt_parts = " ".join(
+                                    f"{k} {v[0]}/{v[1]:.1f}Mpx/{v[2]:.1f}s"
+                                    for k, v in sorted(_rt.items(), key=lambda kv: -kv[1][2]))
+                                _rt.clear()
+                                print(f"[{self.streamer}] OCRcalls {_rt_parts}")
                         # Zone-health monitor (2026-08-09): a calibrated zone yielding ~all-blank
                         # frames while the squads HUD proves this stream is IN GAME is a zone that
                         # misses the feed (a sliver lock, or the streamer moved their layout).
@@ -1968,7 +2047,7 @@ class ChannelWorker(threading.Thread):
         try:
             gstate, gconf, graw = read_game_state(
                 frame_bgra,
-                lambda reg: ocr_with_easyocr(preprocess_for_easyocr(reg)[0]),
+                lambda reg: ocr_with_easyocr(preprocess_for_easyocr(reg, scale=HUD_OCR_SCALE)[0]),
             )
         except Exception as _e:
             gstate, gconf, graw = "unknown", 0, ""
@@ -2049,7 +2128,7 @@ class ChannelWorker(threading.Thread):
         try:
             state, hits, raw, placement = read_end_screen(
                 frame_bgra,
-                lambda reg: ocr_with_easyocr(preprocess_for_easyocr(reg)[0]),
+                lambda reg: ocr_with_easyocr(preprocess_for_easyocr(reg, scale=HUD_OCR_SCALE)[0]),
             )
         except Exception as _e:
             state, hits, raw, placement = None, 0, "", None
@@ -2131,8 +2210,14 @@ class ChannelWorker(threading.Thread):
         import db_log
         for (event_time, best_text, crop, crop_filename, icon_vote, read_count,
              evidence, pos) in completed_events:
+            _t0 = time.perf_counter()
             with self.db_lock:
+                _t1 = time.perf_counter()
+                self._wr_phase['write.lockwait'] += _t1 - _t0
+                self._wr_phase_n['write.lockwait'] += 1
                 parsed = parse_killfeed_line(best_text, self.db, event_time)
+                self._wr_phase['write.parse'] += time.perf_counter() - _t1
+                self._wr_phase_n['write.parse'] += 1
             if not parsed['event_type']:
                 # Counted, not changed (bead: throughput). Four paths reach here -- banner filter,
                 # self-kill after normalisation, name-validity rejection, and plain fall-through on a
@@ -2151,7 +2236,10 @@ class ChannelWorker(threading.Thread):
             # which is exactly why it was built this way.
             pair_verdict = ""
             if evidence:
+                _t0 = time.perf_counter()
                 _v, _reason, _ = killfeed_pairs.resolve(evidence)
+                self._wr_phase['write.pairs'] += time.perf_counter() - _t0
+                self._wr_phase_n['write.pairs'] += 1
                 if _v and parsed['event_type'] in ('Kill', 'Knock'):
                     pair_verdict = _v
                     if PAIR_VERDICT_LOG and _v != parsed['event_type']:
@@ -2204,6 +2292,7 @@ class ChannelWorker(threading.Thread):
                 f"[{self.streamer}] [{timestamp}] {parsed['canonical']}  "
                 f"(event={parsed['event_type']}, atk={parsed['attacker']}, vic={parsed['victim']})"
             )
+            _t0 = time.perf_counter()
             try:
                 db_log.insert_event(
                     streamer=self.streamer,
@@ -2229,6 +2318,10 @@ class ChannelWorker(threading.Thread):
                 )
             except Exception as e:
                 print(f"[{self.streamer}] DB write error: {e}")
+            finally:
+                # Timed even on error: a slow FAILING write is exactly the case worth seeing.
+                self._wr_phase['write.db'] += time.perf_counter() - _t0
+                self._wr_phase_n['write.db'] += 1
 
 
 

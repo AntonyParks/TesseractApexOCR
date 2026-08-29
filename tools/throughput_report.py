@@ -38,9 +38,15 @@ _REPO = os.path.dirname(_HERE)
 os.chdir(_REPO)
 
 FRAME_RE = re.compile(r"\[([^\]]+)\] Frame stats: (\d+) active, (\d+) skipped")
+# (.*?) is non-greedy, so with the write.* sub-split segment present the middle group carries
+# BOTH "parts | write.parts" -- PART_RE picks them all up; names with dots are the sub-splits.
 PHASE_RE = re.compile(r"\[([^\]]+)\] Phase (\d+)s wall \| (.*?) \| accounted ([\d.]+)s")
-PART_RE = re.compile(r"(\w+) ([\d.]+)s/(\d+)")
+PART_RE = re.compile(r"([\w.]+) ([\d.]+)s/(\d+)")
 DROP_RE = re.compile(r"dropped noise=(\d+) parse=(\d+)")
+# Real readtext accounting (2026-08-28): actual OCR invocations per phase label, undiluted by
+# internal-throttle early returns. n/Mpx/sec per label.
+OCRCALLS_RE = re.compile(r"\[([^\]]+)\] OCRcalls (.+)")
+OCRPART_RE = re.compile(r"([\w.]+) (\d+)/([\d.]+)Mpx/([\d.]+)s")
 
 
 def main():
@@ -63,6 +69,7 @@ def main():
 
     totals, per = [], collections.defaultdict(lambda: [0, 0, 0])
     phase_sum, phase_n = collections.Counter(), collections.Counter()
+    ocr_calls = collections.defaultdict(lambda: [0, 0.0, 0.0])   # label -> [n, Mpx, sec]
     wall_sum = acct_sum = 0.0
     drops = [0, 0]
     n_phase = 0
@@ -84,6 +91,11 @@ def main():
             d = DROP_RE.search(line)
             if d:
                 drops[0] += int(d.group(1)); drops[1] += int(d.group(2))
+        m = OCRCALLS_RE.search(line)
+        if m:
+            for name, n, mpx, sec in OCRPART_RE.findall(m.group(2)):
+                oc = ocr_calls[name]
+                oc[0] += int(n); oc[1] += float(mpx); oc[2] += float(sec)
 
     if not totals:
         print(f"no 'Frame stats' lines in {args.log}")
@@ -107,16 +119,30 @@ def main():
         return 0
 
     print(f"\nPHASE BREAKDOWN over {n_phase} intervals ({wall_sum:.0f}s wall)")
-    print(f"   {'phase':12s} {'seconds':>10s} {'% of wall':>10s} {'calls':>8s} {'ms/call':>9s}")
+    print(f"   {'phase':14s} {'seconds':>10s} {'% of wall':>10s} {'calls':>8s} {'ms/call':>9s}")
     for name, secs in phase_sum.most_common():
         c = phase_n[name]
-        print(f"   {name:12s} {secs:10.1f} {100 * secs / max(wall_sum, 1):9.1f}% {c:8d} "
-              f"{1000 * secs / max(c, 1):9.1f}")
-    print(f"   {'ACCOUNTED':12s} {acct_sum:10.1f} {100 * acct_sum / max(wall_sum, 1):9.1f}%")
-    print(f"   {'unaccounted':12s} {wall_sum - acct_sum:10.1f} "
+        nested = "   (inside write)" if name.startswith("write.") else ""
+        print(f"   {name:14s} {secs:10.1f} {100 * secs / max(wall_sum, 1):9.1f}% {c:8d} "
+              f"{1000 * secs / max(c, 1):9.1f}{nested}")
+    print(f"   {'ACCOUNTED':14s} {acct_sum:10.1f} {100 * acct_sum / max(wall_sum, 1):9.1f}%"
+          f"   (write.* excluded -- nested)")
+    print(f"   {'unaccounted':14s} {wall_sum - acct_sum:10.1f} "
           f"{100 * (wall_sum - acct_sum) / max(wall_sum, 1):9.1f}%  <- instrumentation gap")
 
-    top = phase_sum.most_common(1)[0][0] if phase_sum else ""
+    if ocr_calls:
+        tot_n = sum(v[0] for v in ocr_calls.values())
+        tot_s = sum(v[2] for v in ocr_calls.values())
+        print(f"\nREAL READTEXT CALLS (undiluted by throttled no-op wrapper entries)")
+        print(f"   {'label':11s} {'calls':>8s} {'Mpx':>9s} {'sec':>9s} {'ms/call':>8s} "
+              f"{'ms/Mpx':>8s} {'% of OCR sec':>12s}")
+        for name, (n, mpx, sec) in sorted(ocr_calls.items(), key=lambda kv: -kv[1][2]):
+            print(f"   {name:11s} {n:8d} {mpx:9.1f} {sec:9.1f} {1000 * sec / max(n, 1):8.0f} "
+                  f"{1000 * sec / max(mpx, 0.001):8.0f} {100 * sec / max(tot_s, 0.001):11.1f}%")
+        print(f"   {'TOTAL':11s} {tot_n:8d} {sum(v[1] for v in ocr_calls.values()):9.1f} {tot_s:9.1f}")
+
+    _tops = [n for n, _ in phase_sum.most_common() if not n.startswith("write.")]
+    top = _tops[0] if _tops else ""
     print("\nVERDICT")
     if top == "demux":
         print("   demux dominates => FRAME-STARVED. The loop is waiting for bytes, not working.")

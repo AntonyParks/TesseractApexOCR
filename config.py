@@ -976,6 +976,20 @@ WORKER_STALL_RESTART_SECONDS = 120  # Force-restart a worker that is attached to
 # turning this off never changes control flow.
 PHASE_TIMING_LOG = True
 
+# ---- HUD OCR scale (bead: HUD upscale is 61% of loop wall) -------------------------------------
+# preprocess_for_easyocr's 2x INTER_CUBIC upscale is calibrated for ~14px killfeed text. The four
+# HUD readers (squads counter, end-screen, begin/lobby game-state, victory banner) read BANNER-sized
+# text through the same function, paying 4x the pixels for no recall need -- measured at 61% of
+# worker wall vs the killfeed path's 11% (phase timing, 5,272 combat intervals, 2026-08-28).
+# 1 = HUD regions skip the upscale (killfeed path is untouched; it keeps its own scale=2).
+# 2 = restore the old behaviour (revert switch -- no code edit needed).
+# Pre-registered prediction at deploy: endscreen/squads/gamestate ms/call each fall ~3-4x; if they
+# don't move, the HUD cost is not pixel-bound and the premise is wrong (go to the contention
+# hypothesis instead). Offline gate: tools/golden/hud_recall.py must show no detection loss first.
+# HELD AT 2 until that gate passes -- the stall watchdog can restart ocr.py at any moment, which
+# would otherwise deploy the untested scale. Flip to 1 only after the gate.
+HUD_OCR_SCALE = 2
+
 # ---- Cross-frame kill/knock pairing (source 3; killfeed_pairs.cross_frame_signals) -------------
 # The user's rule from game knowledge: a SECOND killfeed line for the same attacker+victim within
 # ~8s is the finish, because the first was the knock.
