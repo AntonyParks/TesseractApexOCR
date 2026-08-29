@@ -990,10 +990,12 @@ PHASE_TIMING_LOG = True
 # So this flag now feeds ONLY the read_game_state call site (gamestate: 23.1% of combat wall,
 # 14.9s/call -- the single largest HUD phase). 1 = no upscale there; 2 = old behaviour (revert
 # switch, no code edit needed). Killfeed OCR has its own scale=2 and is untouched throughout.
-# HELD AT 2 until the larger gamestate-only gate (900 frames, --readers gs) confirms the n=27
-# result -- the stall watchdog can restart ocr.py at any moment, which would otherwise deploy the
-# untested scale. Pre-registered prediction at deploy: gamestate ms/call falls ~3-4x.
-HUD_OCR_SCALE = 2
+# GATED AND FLIPPED 2026-08-28: the 900-frame gamestate-only gate passed 111/111 (84 lobby, 27
+# begin) with zero lost/gained/changed, on top of the first gate's 27/27 -- 138 verified
+# detections, zero drift. Pre-registered prediction at deploy: gamestate ms/call falls ~3-4x
+# (was 14.9s/call); if it doesn't move, the cost is not pixel-bound -- revert to 2 and go to the
+# contention hypothesis.
+HUD_OCR_SCALE = 1
 
 # ---- Cross-frame kill/knock pairing (source 3; killfeed_pairs.cross_frame_signals) -------------
 # The user's rule from game knowledge: a SECOND killfeed line for the same attacker+victim within
