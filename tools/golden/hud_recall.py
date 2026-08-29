@@ -62,13 +62,21 @@ def read_frame(path):
     return cv2.cvtColor(im, cv2.COLOR_BGR2BGRA)
 
 
-def probe(frame_bgra, scale: int) -> dict:
-    """Run all four HUD readers exactly as the live loop wires them, at the given scale."""
+def probe(frame_bgra, scale: int, readers: set) -> dict:
+    """Run the selected HUD readers exactly as the live loop wires them, at the given scale.
+    Unselected readers report as undetected -- compare runs must use the same --readers."""
     ocr_region = lambda reg: ocr_with_easyocr(preprocess_for_easyocr(reg, scale=scale)[0])  # noqa: E731
-    end_state, end_hits, _end_raw, end_place = read_end_screen(frame_bgra, ocr_region)
-    gs_state, gs_conf, _gs_raw = read_game_state(frame_bgra, ocr_region)
-    squads, players, _sq_raw = read_squads_left(frame_bgra, ocr_region)
-    won, _v_raw = read_victory_banner(frame_bgra, ocr_region)
+    end_state, end_hits, end_place = None, 0, None
+    gs_state, gs_conf = "unknown", 0
+    squads, players, won = None, None, False
+    if "end" in readers:
+        end_state, end_hits, _end_raw, end_place = read_end_screen(frame_bgra, ocr_region)
+    if "gs" in readers:
+        gs_state, gs_conf, _gs_raw = read_game_state(frame_bgra, ocr_region)
+    if "squads" in readers:
+        squads, players, _sq_raw = read_squads_left(frame_bgra, ocr_region)
+    if "victory" in readers:
+        won, _v_raw = read_victory_banner(frame_bgra, ocr_region)
     return {"end": end_state, "end_hits": end_hits, "placement": end_place,
             "gs": gs_state, "gs_conf": gs_conf,
             "squads": squads, "players": players, "victory": bool(won)}
@@ -94,10 +102,14 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", help="write the snapshot here (relative to repo root)")
     ap.add_argument("--compare", help="diff against a previously written snapshot")
+    ap.add_argument("--readers", default="end,gs,squads,victory",
+                    help="comma list of readers to probe (end,gs,squads,victory); fewer = faster, "
+                         "for a reader-focused gate at larger --sample. Compare runs must match.")
     args = ap.parse_args()
+    readers = {r.strip() for r in args.readers.split(",") if r.strip()}
 
     files = collect_files(args.sample, args.seed)
-    print(f"probing {len(files)} frames at scale={args.scale}", flush=True)
+    print(f"probing {len(files)} frames at scale={args.scale} readers={sorted(readers)}", flush=True)
 
     rows = []
     for i, f in enumerate(files):
@@ -105,7 +117,7 @@ def main():
         if frame is None:
             print(f"  !! unreadable: {f}")
             continue
-        r = probe(frame, args.scale)
+        r = probe(frame, args.scale, readers)
         r["file"] = f.replace("\\", "/")
         r["scale"] = args.scale
         rows.append(r)

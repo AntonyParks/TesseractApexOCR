@@ -1328,9 +1328,11 @@ class ChannelWorker(threading.Thread):
                             _ocr_tl.phase = 'victory'
                             _t0 = time.perf_counter()
                             try:
+                                # scale=2 REQUIRED (hud_recall gate 2026-08-28): victory shares the
+                                # end-screen family; the de-upscale lost/corrupted detections there.
                                 _won, _vraw = read_victory_banner(
                                     frame_bgra,
-                                    lambda reg: ocr_with_easyocr(preprocess_for_easyocr(reg, scale=HUD_OCR_SCALE)[0]),
+                                    lambda reg: ocr_with_easyocr(preprocess_for_easyocr(reg)[0]),
                                 )
                             except Exception as _e:
                                 _won, _vraw = False, ""
@@ -1384,9 +1386,11 @@ class ChannelWorker(threading.Thread):
                         self._squads_read_asap = False
                         _ocr_tl.phase = 'squads'
                         _t0 = time.perf_counter()
+                        # scale=2 REQUIRED (hud_recall gate 2026-08-28): the squads counter is SMALL
+                        # HUD text; scale=1 lost 21/80 detections and misread 2 values outright.
                         sq, pl, _raw = read_squads_left(
                             frame_bgra,
-                            lambda reg: ocr_with_easyocr(preprocess_for_easyocr(reg, scale=HUD_OCR_SCALE)[0]),
+                            lambda reg: ocr_with_easyocr(preprocess_for_easyocr(reg)[0]),
                         )
                         _phase['squads'] += time.perf_counter() - _t0
                         _phase_n['squads'] += 1
@@ -2126,9 +2130,11 @@ class ChannelWorker(threading.Thread):
             return
         self._last_endscreen_read = now
         try:
+            # scale=2 REQUIRED (hud_recall gate 2026-08-28): scale=1 lost 8/50 placements and
+            # misread two (16->18), and flipped spectate detections both ways (4 lost, 3 gained).
             state, hits, raw, placement = read_end_screen(
                 frame_bgra,
-                lambda reg: ocr_with_easyocr(preprocess_for_easyocr(reg, scale=HUD_OCR_SCALE)[0]),
+                lambda reg: ocr_with_easyocr(preprocess_for_easyocr(reg)[0]),
             )
         except Exception as _e:
             state, hits, raw, placement = None, 0, "", None

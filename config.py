@@ -977,17 +977,22 @@ WORKER_STALL_RESTART_SECONDS = 120  # Force-restart a worker that is attached to
 PHASE_TIMING_LOG = True
 
 # ---- HUD OCR scale (bead: HUD upscale is 61% of loop wall) -------------------------------------
-# preprocess_for_easyocr's 2x INTER_CUBIC upscale is calibrated for ~14px killfeed text. The four
-# HUD readers (squads counter, end-screen, begin/lobby game-state, victory banner) read BANNER-sized
-# text through the same function, paying 4x the pixels for no recall need -- measured at 61% of
-# worker wall vs the killfeed path's 11% (phase timing, 5,272 combat intervals, 2026-08-28).
-# 1 = HUD regions skip the upscale (killfeed path is untouched; it keeps its own scale=2).
-# 2 = restore the old behaviour (revert switch -- no code edit needed).
-# Pre-registered prediction at deploy: endscreen/squads/gamestate ms/call each fall ~3-4x; if they
-# don't move, the HUD cost is not pixel-bound and the premise is wrong (go to the contention
-# hypothesis instead). Offline gate: tools/golden/hud_recall.py must show no detection loss first.
-# HELD AT 2 until that gate passes -- the stall watchdog can restart ocr.py at any moment, which
-# would otherwise deploy the untested scale. Flip to 1 only after the gate.
+# preprocess_for_easyocr's 2x INTER_CUBIC upscale is calibrated for ~14px killfeed text; the HUD
+# readers pay 4x the pixels through the same function -- measured at 61% of worker wall vs the
+# killfeed path's 11% (phase timing, 5,272 combat intervals, 2026-08-28).
+#
+# GATE RESULT (tools/golden/hud_recall.py, 300 frames, 2026-08-28): the de-upscale is SAFE ONLY for
+# the begin/lobby game-state reader (27/27 detections, zero drift). It is UNSAFE for the others --
+# squads lost 21/80 and misread 2 values, placement lost 8/50 and misread 2 (16->18), end-screen
+# flipped spectate both ways. Those three call sites are therefore hardcoded back to scale 2 in
+# ocr.py; the squads counter and recap strip are SMALL text, not banner text.
+#
+# So this flag now feeds ONLY the read_game_state call site (gamestate: 23.1% of combat wall,
+# 14.9s/call -- the single largest HUD phase). 1 = no upscale there; 2 = old behaviour (revert
+# switch, no code edit needed). Killfeed OCR has its own scale=2 and is untouched throughout.
+# HELD AT 2 until the larger gamestate-only gate (900 frames, --readers gs) confirms the n=27
+# result -- the stall watchdog can restart ocr.py at any moment, which would otherwise deploy the
+# untested scale. Pre-registered prediction at deploy: gamestate ms/call falls ~3-4x.
 HUD_OCR_SCALE = 2
 
 # ---- Cross-frame kill/knock pairing (source 3; killfeed_pairs.cross_frame_signals) -------------
