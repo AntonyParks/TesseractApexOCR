@@ -11,6 +11,15 @@ so later runs sail through automatically until that cookie expires. When it expi
 automated run can no longer clear the challenge -- that is not a bug to code around, it is
 the design. Re-seed the cookie with a human in the loop via --seed.
 
+OFFICIAL API (investigated 2026-08-30): api.mozambiquehe.re/leaderboard with
+legend=Global&key=rankScore&platform=PC returns exactly the ladder we need (top 500 by RP)
+-- but that endpoint is "currently unavailable to new users" per its own docs, and no key
+exists in .env. The live site page itself has NO data XHR (the table is server-rendered
+into the Cloudflare-protected HTML; verified by resource-timing enumeration), so there is
+no side-door either. The browser path therefore STAYS. If a working key is ever obtained,
+put it in .env as ALS_API_KEY=... and the API path below activates automatically (tried
+first, browser fallback); validate it once with --api.
+
 Usage:
     python update_leaderboard.py                # refresh if CSV older than MAX_AGE_HOURS
     python update_leaderboard.py --force        # refresh regardless of age
@@ -18,6 +27,8 @@ Usage:
     python update_leaderboard.py --seed         # RE-SEED: open the window and wait for a
                                                 #   human to solve the Turnstile, then write.
     python update_leaderboard.py --timeout 90   # override the table-wait (seconds)
+    python update_leaderboard.py --api          # API only (needs ALS_API_KEY): validate the
+                                                #   key + response shape, no browser fallback
 
 An automated run that times out on the challenge exits 2 (distinct from a hard failure,
 exit 1) and prints the --seed instruction, so a scheduler can detect "cookie expired,
@@ -77,6 +88,78 @@ def csv_age_hours() -> float:
     if not CSV_PATH.exists():
         return float("inf")
     return (time.time() - CSV_PATH.stat().st_mtime) / 3600.0
+
+
+# ---- Official API path (dormant until a key exists) ---------------------------------------------
+API_URL = ("https://api.mozambiquehe.re/leaderboard"
+           "?legend=Global&key=rankScore&platform=PC")
+API_KEY_ENV = "ALS_API_KEY"
+
+
+def _api_key() -> str:
+    """ALS_API_KEY from the environment; importing config loads .env into os.environ."""
+    import os
+    try:
+        import config  # noqa: F401  (side effect: .env -> os.environ)
+    except Exception:
+        pass
+    return (os.environ.get(API_KEY_ENV) or "").strip()
+
+
+def fetch_api(key: str) -> list[tuple[int, str, int]]:
+    """Fetch the ranked ladder from the official API (top 500 by rankScore).
+
+    UNVALIDATED SHAPE: docs promise entries of (UID, name, platform, value) but no working
+    key has ever been available to observe a real payload, so this parses defensively --
+    entries may arrive as a list or under a wrapper key, ranked either by explicit field or
+    by order. Fails loudly with a payload snippet on anything unrecognized so the first
+    --api run with a real key is diagnostic rather than silently wrong.
+    """
+    import json
+    import urllib.request
+
+    # Python-urllib's default UA trips Cloudflare's bot filter (error 1010) before the app
+    # layer ever sees the key; a plain client UA reaches the API proper (curl does too).
+    req = urllib.request.Request(API_URL, headers={"Authorization": key,
+                                                   "User-Agent": "curl/8.4.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        # The API puts its diagnosis in the error body ("API key doesn't exist !",
+        # "unavailable for your API key", ...) -- surface it, not just the status.
+        detail = e.read().decode("utf-8", errors="replace")[:200]
+        raise RuntimeError(f"API HTTP {e.code}: {detail!r}") from None
+    if body.lstrip()[:1] not in "[{":
+        raise RuntimeError(f"API returned non-JSON: {body[:200]!r}")
+    data = json.loads(body)
+    if isinstance(data, dict):
+        if "Error" in data:
+            raise RuntimeError(f"API error: {data['Error']!r}")
+        # unwrap a single-list wrapper ({"leaderboard": [...]} or similar)
+        lists = [v for v in data.values() if isinstance(v, list) and v]
+        if len(lists) != 1:
+            raise RuntimeError(f"unrecognized API payload shape: {body[:300]!r}")
+        data = lists[0]
+    if not isinstance(data, list):
+        raise RuntimeError(f"unrecognized API payload shape: {body[:300]!r}")
+
+    players: list[tuple[int, str, int]] = []
+    for i, e in enumerate(data):
+        if not isinstance(e, dict):
+            raise RuntimeError(f"unrecognized API entry: {e!r}")
+        name = next((str(e[k]).strip() for k in ("name", "playerName", "player") if e.get(k)), "")
+        val = next((e[k] for k in ("value", "rankScore", "rp", "score") if k in e), None)
+        rank = next((e[k] for k in ("rank", "position", "pos") if k in e), i + 1)
+        try:
+            rp = int(str(val).replace(",", ""))
+            rank = int(rank)
+        except (TypeError, ValueError):
+            raise RuntimeError(f"unparseable API entry: {e!r}")
+        if name:
+            players.append((rank, name, rp))
+    players.sort(key=lambda p: p[0])
+    return players
 
 
 def _row_count(driver) -> int:
@@ -209,6 +292,9 @@ def main() -> int:
     ap.add_argument("--timeout", type=int, default=None,
                     help="override the table-wait in seconds "
                          f"(default {WAIT_AUTO} auto / {WAIT_SEED} with --seed)")
+    ap.add_argument("--api", action="store_true",
+                    help=f"official-API only (needs {API_KEY_ENV} in .env): validate the key "
+                         "and response shape, no browser fallback. Implies --force.")
     args = ap.parse_args()
 
     age = csv_age_hours()
@@ -217,28 +303,50 @@ def main() -> int:
         print(f"CSV age: {age:.1f}h ({'fresh' if fresh else 'stale'}, max {MAX_AGE_HOURS}h)")
         return 0 if fresh else 1
 
-    if not (args.force or args.seed) and age <= MAX_AGE_HOURS:
+    if not (args.force or args.seed or args.api) and age <= MAX_AGE_HOURS:
         print(f"CSV is {age:.1f}h old (max {MAX_AGE_HOURS}h) -- nothing to do. Use --force to refresh anyway.")
         return 0
 
-    wait = args.timeout if args.timeout is not None else (WAIT_SEED if args.seed else WAIT_AUTO)
-    print(f"{'Re-seeding via' if args.seed else 'Scraping'} {URL}", flush=True)
-    try:
-        players = scrape(wait_secs=wait, interactive=args.seed)
-    except ChallengeNotCleared as e:
-        # Cookie expired / challenge returned -- a human must pass it. Distinct exit code so a
-        # scheduler can alert "needs a --seed" rather than treating it as a generic crash.
-        print(f"Cloudflare challenge NOT cleared ({e}). The saved cookie has likely expired.")
-        if not args.seed:
-            print("  Re-seed it with a human in the loop:  python update_leaderboard.py --seed")
-        print("  Keeping the existing CSV.")
-        return 2
-    except Exception as e:
-        print(f"Scrape FAILED ({type(e).__name__}: {e}) -- keeping the existing CSV.")
-        return 1
+    # Official API first whenever a key exists (or --api demands it); browser otherwise.
+    # --seed skips the API try: its whole purpose is refreshing the browser cookie.
+    key = _api_key()
+    players = None
+    if args.api or (key and not args.seed):
+        if not key:
+            print(f"--api requires {API_KEY_ENV} in .env -- none found. "
+                  "Register at apexlegendsapi.com (note: the leaderboard endpoint is "
+                  "closed to new users as of 2026-08-30).")
+            return 1
+        print(f"Fetching official API ({API_URL.split('?')[0]}) ...", flush=True)
+        try:
+            players = fetch_api(key)
+            print(f"  API returned {len(players)} rows.", flush=True)
+        except Exception as e:
+            print(f"  API path failed: {e}")
+            if args.api:
+                return 1
+            print("  Falling back to the browser scrape.", flush=True)
+            players = None
+
+    if players is None:
+        wait = args.timeout if args.timeout is not None else (WAIT_SEED if args.seed else WAIT_AUTO)
+        print(f"{'Re-seeding via' if args.seed else 'Scraping'} {URL}", flush=True)
+        try:
+            players = scrape(wait_secs=wait, interactive=args.seed)
+        except ChallengeNotCleared as e:
+            # Cookie expired / challenge returned -- a human must pass it. Distinct exit code so a
+            # scheduler can alert "needs a --seed" rather than treating it as a generic crash.
+            print(f"Cloudflare challenge NOT cleared ({e}). The saved cookie has likely expired.")
+            if not args.seed:
+                print("  Re-seed it with a human in the loop:  python update_leaderboard.py --seed")
+            print("  Keeping the existing CSV.")
+            return 2
+        except Exception as e:
+            print(f"Scrape FAILED ({type(e).__name__}: {e}) -- keeping the existing CSV.")
+            return 1
 
     if len(players) < MIN_ROWS_SANE:
-        print(f"Scrape returned only {len(players)} rows (< {MIN_ROWS_SANE}) -- keeping the existing CSV.")
+        print(f"Returned only {len(players)} rows (< {MIN_ROWS_SANE}) -- keeping the existing CSV.")
         return 1
 
     old_names: set[str] = set()
