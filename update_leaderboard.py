@@ -1,13 +1,27 @@
 """Refresh apex_ranked_leaderboard.csv from apexlegendsstatus.com's live ranked leaderboard.
 
 The site sits behind Cloudflare's JS challenge, so plain HTTP clients get 403 -- a real
-browser engine is required. This drives Edge (preinstalled on Windows) headlessly via
-Selenium, waits for the table to render, and extracts (rank, player, RP) rows.
+browser engine is required. This drives a HEADED Edge (preinstalled on Windows) via
+Selenium against a PERSISTENT profile (edge_profile/), waits for the table to render, and
+extracts (rank, player, RP) rows.
+
+    ==> Cloudflare cannot be defeated by a bot; it is PASSED by a human ONCE. <==
+The persistent profile stores the cf_clearance cookie earned by a manual Turnstile solve,
+so later runs sail through automatically until that cookie expires. When it expires the
+automated run can no longer clear the challenge -- that is not a bug to code around, it is
+the design. Re-seed the cookie with a human in the loop via --seed.
 
 Usage:
     python update_leaderboard.py                # refresh if CSV older than MAX_AGE_HOURS
     python update_leaderboard.py --force        # refresh regardless of age
     python update_leaderboard.py --check        # exit 0 if fresh, 1 if stale (no scrape)
+    python update_leaderboard.py --seed         # RE-SEED: open the window and wait for a
+                                                #   human to solve the Turnstile, then write.
+    python update_leaderboard.py --timeout 90   # override the table-wait (seconds)
+
+An automated run that times out on the challenge exits 2 (distinct from a hard failure,
+exit 1) and prints the --seed instruction, so a scheduler can detect "cookie expired,
+needs a human" specifically.
 
 The CSV feeds database.py::load_top_players, which seeds every listed name as a
 protected 'pro' entry so OCR fuzzy-matching never merges garbles INTO a pro name.
@@ -27,10 +41,23 @@ URL = "https://apexlegendsstatus.com/live-ranked-leaderboards/Battle_Royale/PC"
 CSV_PATH = Path("apex_ranked_leaderboard.csv")
 MIN_ROWS_SANE = 200   # refuse to overwrite the CSV with a suspiciously short scrape
 
+# Table-wait defaults (seconds). AUTO is what an unattended/scheduled run allows the
+# already-seeded cookie to clear in; if the challenge comes back it will not clear at all,
+# so a longer AUTO wait only delays the inevitable --seed. SEED is the human-in-the-loop
+# budget: long enough to walk over and click the checkbox.
+WAIT_AUTO = 75
+WAIT_SEED = 240
+
 # Persistent Edge profile so a manually-solved Cloudflare Turnstile challenge's
 # cf_clearance cookie survives across runs -- without this every run looks like a
 # brand-new browser and Cloudflare re-challenges every time (verified 2026-07-10).
 EDGE_PROFILE_DIR = Path("edge_profile").resolve()
+
+
+class ChallengeNotCleared(Exception):
+    """The ranked table never rendered within the wait budget -- i.e. the Cloudflare
+    challenge was not passed. Distinct from a genuine scrape/driver failure so main() can
+    exit 2 ('cookie expired, a human must --seed') rather than 1 ('something broke')."""
 
 try:
     from config import LEADERBOARD_MAX_AGE_HOURS as MAX_AGE_HOURS
@@ -52,18 +79,72 @@ def csv_age_hours() -> float:
     return (time.time() - CSV_PATH.stat().st_mtime) / 3600.0
 
 
-def scrape() -> list[tuple[int, str, int]]:
-    """Drive a HEADED Edge window (Cloudflare's challenge never clears in headless mode,
-    verified 2026-07-05) to the leaderboard, expand the client-side DataTable to show all
-    rows, and extract (rank, player, RP).
+def _row_count(driver) -> int:
+    from selenium.webdriver.common.by import By
+    try:
+        return len(driver.find_elements(By.CSS_SELECTOR, "#liveTable tbody tr"))
+    except Exception:
+        return 0
+
+
+def _extract_rows(driver) -> list[tuple[int, str, int]]:
+    """Read (rank, player, RP) from the rendered #liveTable. Assumes the table is present.
 
     Page structure (verified): #liveTable rows with cells
       [avatar] [#rank (+rank-change)] [name \n status lines...] [RP \n RP-change]
     """
-    from selenium import webdriver
     from selenium.webdriver.common.by import By
+
+    # The table is a client-side DataTable paginated at 50/page with ALL rows in its data
+    # model -- switch it to show everything. Guarded: if the DataTable JS API isn't present
+    # (site rewrite, partial load) we still read whichever rows ARE in the DOM rather than
+    # crashing, and MIN_ROWS_SANE downstream rejects a too-short read.
+    try:
+        driver.execute_script("$('#liveTable').DataTable().page.len(-1).draw(false);")
+        _deadline = time.time() + 20
+        while time.time() < _deadline and _row_count(driver) <= 100:
+            time.sleep(1)
+    except Exception as e:
+        print(f"  (DataTable expand skipped: {type(e).__name__}; reading rows present)", flush=True)
+
+    rows = driver.find_elements(By.CSS_SELECTOR, "#liveTable tbody tr")
+    players: list[tuple[int, str, int]] = []
+    seen_ranks: set[int] = set()
+    for row in rows:
+        cells = row.find_elements(By.TAG_NAME, "td")
+        if len(cells) < 4:
+            continue
+        rank_txt = (cells[1].text or "").splitlines()
+        m_rank = re.search(r"#\s*(\d+)", rank_txt[0] if rank_txt else "")
+        if not m_rank:
+            continue
+        rank = int(m_rank.group(1))
+        if rank in seen_ranks:
+            continue
+        name_lines = (cells[2].text or "").splitlines()
+        name = name_lines[0].strip() if name_lines else ""
+        rp_lines = (cells[3].text or "").splitlines()
+        rp_digits = re.sub(r"[^\d]", "", rp_lines[0]) if rp_lines else ""
+        if not name or not rp_digits:
+            continue
+        seen_ranks.add(rank)
+        players.append((rank, name, int(rp_digits)))
+
+    players.sort(key=lambda p: p[0])
+    return players
+
+
+def scrape(wait_secs: int = WAIT_AUTO, interactive: bool = False) -> list[tuple[int, str, int]]:
+    """Drive a HEADED Edge window (Cloudflare's challenge never clears in headless mode,
+    verified 2026-07-05) against the persistent profile, wait up to wait_secs for the ranked
+    table, then extract rows.
+
+    interactive=True prints "click the checkbox" guidance and is used by --seed to let a
+    human pass the Turnstile; the extraction is identical either way. Raises
+    ChallengeNotCleared if the table never appears within wait_secs (challenge not passed).
+    """
+    from selenium import webdriver
     from selenium.webdriver.edge.options import Options
-    from selenium.webdriver.support.ui import WebDriverWait
 
     EDGE_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -76,44 +157,31 @@ def scrape() -> list[tuple[int, str, int]]:
 
     driver = webdriver.Edge(options=opts)
     try:
-        driver.set_page_load_timeout(60)
-        driver.get(URL)
-        # Cloudflare interstitials for a few seconds before the real page loads.
-        WebDriverWait(driver, 45).until(
-            lambda d: len(d.find_elements(By.CSS_SELECTOR, "#liveTable tbody tr")) > 10
-        )
-        # The table is a client-side DataTable paginated at 50/page with ALL rows in its
-        # data model -- switch it to show everything, then read the DOM once.
-        driver.execute_script("$('#liveTable').DataTable().page.len(-1).draw(false);")
-        WebDriverWait(driver, 20).until(
-            lambda d: len(d.find_elements(By.CSS_SELECTOR, "#liveTable tbody tr")) > 100
-        )
-        rows = driver.find_elements(By.CSS_SELECTOR, "#liveTable tbody tr")
+        driver.set_page_load_timeout(90)
+        # A challenge/slow page can make .get() itself time out; that's fine -- the page is
+        # still loading in the window, so swallow it and poll the DOM for the table instead.
+        try:
+            driver.get(URL)
+        except Exception as e:
+            print(f"  (initial page load slow: {type(e).__name__}; polling for table)", flush=True)
 
-        players: list[tuple[int, str, int]] = []
-        seen_ranks: set[int] = set()
-        for row in rows:
-            cells = row.find_elements(By.TAG_NAME, "td")
-            if len(cells) < 4:
-                continue
-            rank_txt = (cells[1].text or "").splitlines()
-            m_rank = re.search(r"#\s*(\d+)", rank_txt[0] if rank_txt else "")
-            if not m_rank:
-                continue
-            rank = int(m_rank.group(1))
-            if rank in seen_ranks:
-                continue
-            name_lines = (cells[2].text or "").splitlines()
-            name = name_lines[0].strip() if name_lines else ""
-            rp_lines = (cells[3].text or "").splitlines()
-            rp_digits = re.sub(r"[^\d]", "", rp_lines[0]) if rp_lines else ""
-            if not name or not rp_digits:
-                continue
-            seen_ranks.add(rank)
-            players.append((rank, name, int(rp_digits)))
+        if interactive:
+            print(">>> If a Cloudflare 'Verify you are human' checkbox appears, CLICK IT. <<<", flush=True)
+        print(f"  waiting up to {wait_secs}s for the ranked table...", flush=True)
 
-        players.sort(key=lambda p: p[0])
-        return players
+        deadline = time.time() + wait_secs
+        n = 0
+        while time.time() < deadline:
+            n = _row_count(driver)
+            if n > 10:
+                break
+            time.sleep(3)
+        if n <= 10:
+            raise ChallengeNotCleared(
+                f"table not present after {wait_secs}s (Cloudflare challenge not cleared)")
+
+        print(f"  table detected ({n} rows); expanding + reading...", flush=True)
+        return _extract_rows(driver)
     finally:
         driver.quit()
 
@@ -131,9 +199,16 @@ def write_csv(players: list[tuple[int, str, int]]) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--force", action="store_true", help="refresh regardless of CSV age")
     ap.add_argument("--check", action="store_true", help="only report freshness, no scrape")
+    ap.add_argument("--seed", "--interactive", dest="seed", action="store_true",
+                    help="RE-SEED the cf_clearance cookie: open the window and wait "
+                         f"{WAIT_SEED}s for a human to solve the Turnstile, then write. "
+                         "Implies --force.")
+    ap.add_argument("--timeout", type=int, default=None,
+                    help="override the table-wait in seconds "
+                         f"(default {WAIT_AUTO} auto / {WAIT_SEED} with --seed)")
     args = ap.parse_args()
 
     age = csv_age_hours()
@@ -142,13 +217,22 @@ def main() -> int:
         print(f"CSV age: {age:.1f}h ({'fresh' if fresh else 'stale'}, max {MAX_AGE_HOURS}h)")
         return 0 if fresh else 1
 
-    if not args.force and age <= MAX_AGE_HOURS:
+    if not (args.force or args.seed) and age <= MAX_AGE_HOURS:
         print(f"CSV is {age:.1f}h old (max {MAX_AGE_HOURS}h) -- nothing to do. Use --force to refresh anyway.")
         return 0
 
-    print(f"Scraping {URL} ...", flush=True)
+    wait = args.timeout if args.timeout is not None else (WAIT_SEED if args.seed else WAIT_AUTO)
+    print(f"{'Re-seeding via' if args.seed else 'Scraping'} {URL}", flush=True)
     try:
-        players = scrape()
+        players = scrape(wait_secs=wait, interactive=args.seed)
+    except ChallengeNotCleared as e:
+        # Cookie expired / challenge returned -- a human must pass it. Distinct exit code so a
+        # scheduler can alert "needs a --seed" rather than treating it as a generic crash.
+        print(f"Cloudflare challenge NOT cleared ({e}). The saved cookie has likely expired.")
+        if not args.seed:
+            print("  Re-seed it with a human in the loop:  python update_leaderboard.py --seed")
+        print("  Keeping the existing CSV.")
+        return 2
     except Exception as e:
         print(f"Scrape FAILED ({type(e).__name__}: {e}) -- keeping the existing CSV.")
         return 1
@@ -172,6 +256,8 @@ def main() -> int:
     if new_names:
         sample = sorted(new_names)[:10]
         print("  new e.g.:", ", ".join(sample))
+    if args.seed:
+        print("cf_clearance re-seeded in edge_profile/ -- automated runs should clear again.")
     return 0
 
 
