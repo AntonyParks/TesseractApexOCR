@@ -199,7 +199,10 @@ def _extract_rows(driver) -> list[tuple[int, str, int]]:
             if (!c || c.length < 4) return null;
             const nameEl = c[2].querySelector('.v2-lb-player__name');
             const rpEl = c[3].querySelector('.v2-lb-score__value');
-            return [c[1].textContent,
+            // .v2-lb-rank only: the cell's whole textContent glues the rank-change digits on
+            // ("#201" + down 9 -> "#2019"), corrupting rank order and the dedup key.
+            const rankEl = c[1].querySelector('.v2-lb-rank');
+            return [rankEl ? rankEl.textContent : (c[1].innerText || '').split('\\n')[0],
                     nameEl ? nameEl.textContent : (c[2].innerText || '').split('\\n')[0],
                     rpEl ? rpEl.textContent : (c[3].innerText || '').split('\\n')[0]];
         });""")
@@ -218,6 +221,10 @@ def _extract_rows(driver) -> list[tuple[int, str, int]]:
         name = (name or "").strip()
         rp_digits = re.sub(r"[^\d]", "", rp_txt or "")
         if not name or not rp_digits:
+            continue
+        # The redesigned site truncates some names to a bare stream prefix ("twitch.tv/"). Seeded
+        # as a protected pro name, that would attract every stream-tagged OCR read -- skip it.
+        if re.fullmatch(r"(?i)(twitch(\.tv)?|ttv|yt|youtube|kick)\s*/?", name):
             continue
         seen_ranks.add(rank)
         players.append((rank, name, int(rp_digits)))
@@ -356,6 +363,14 @@ def main() -> int:
 
     if len(players) < MIN_ROWS_SANE:
         print(f"Returned only {len(players)} rows (< {MIN_ROWS_SANE}) -- keeping the existing CSV.")
+        return 1
+
+    # A ladder is sorted by RP: if RP ever RISES in rank order, ranks were mis-parsed (the
+    # 2026-10 "#201"+"9" -> 2019 bug passed the row-count floor). Small inversions happen live
+    # (RP moves between page render and rank assignment), so tolerate a handful.
+    inversions = sum(1 for a, b in zip(players, players[1:]) if b[2] > a[2])
+    if inversions > max(5, len(players) // 100):
+        print(f"RP rises in rank order {inversions} times -- ranks mis-parsed; keeping the existing CSV.")
         return 1
 
     old_names: set[str] = set()
