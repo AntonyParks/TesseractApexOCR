@@ -190,24 +190,33 @@ def _extract_rows(driver) -> list[tuple[int, str, int]]:
     except Exception as e:
         print(f"  (DataTable expand skipped: {type(e).__name__}; reading rows present)", flush=True)
 
-    rows = driver.find_elements(By.CSS_SELECTOR, "#liveTable tbody tr")
+    # Read via DOM textContent, NOT Selenium's .text: .text returns only RENDERED-visible text, and
+    # the 2026-10 site redesign (v2-lb-* markup) plus a cookie-consent overlay left every row past
+    # the first screen reading as "" (6 of 800 parsed). textContent is independent of visibility.
+    raw = driver.execute_script("""
+        return Array.from(document.querySelectorAll('#liveTable tbody tr')).map(tr => {
+            const c = tr.cells;
+            if (!c || c.length < 4) return null;
+            const nameEl = c[2].querySelector('.v2-lb-player__name');
+            const rpEl = c[3].querySelector('.v2-lb-score__value');
+            return [c[1].textContent,
+                    nameEl ? nameEl.textContent : (c[2].innerText || '').split('\\n')[0],
+                    rpEl ? rpEl.textContent : (c[3].innerText || '').split('\\n')[0]];
+        });""")
     players: list[tuple[int, str, int]] = []
     seen_ranks: set[int] = set()
-    for row in rows:
-        cells = row.find_elements(By.TAG_NAME, "td")
-        if len(cells) < 4:
+    for item in raw:
+        if not item:
             continue
-        rank_txt = (cells[1].text or "").splitlines()
-        m_rank = re.search(r"#\s*(\d+)", rank_txt[0] if rank_txt else "")
+        rank_txt, name, rp_txt = item
+        m_rank = re.search(r"#\s*(\d+)", rank_txt or "")
         if not m_rank:
             continue
         rank = int(m_rank.group(1))
         if rank in seen_ranks:
             continue
-        name_lines = (cells[2].text or "").splitlines()
-        name = name_lines[0].strip() if name_lines else ""
-        rp_lines = (cells[3].text or "").splitlines()
-        rp_digits = re.sub(r"[^\d]", "", rp_lines[0]) if rp_lines else ""
+        name = (name or "").strip()
+        rp_digits = re.sub(r"[^\d]", "", rp_txt or "")
         if not name or not rp_digits:
             continue
         seen_ranks.add(rank)
