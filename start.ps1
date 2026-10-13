@@ -10,6 +10,24 @@ $Python    = "$PSScriptRoot\.venv\Scripts\python.exe"
 $OcrScript = "$PSScriptRoot\ocr.py"
 $ApiScript = "$PSScriptRoot\api.py"
 
+# ── Single-supervisor lock ──────────────────────────────────────────────────
+# A process-list guard cannot see an ELEVATED supervisor from a non-elevated shell (its
+# CommandLine and ExecutablePath read as empty), which is how two stacks ran in parallel on
+# 2026-08-30. A PID file works across elevation: Get-Process -Id can always see the process.
+$PidFile = "$PSScriptRoot\logs\stack.pid"
+if (Test-Path $PidFile) {
+    $owner = Get-Content $PidFile -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($owner -match '^\d+$' -and $owner -ne "$PID") {
+        $proc = Get-Process -Id ([int]$owner) -ErrorAction SilentlyContinue
+        if ($proc -and $proc.ProcessName -eq 'powershell') {
+            Write-Host "[supervisor] another stack is running (PID $owner) - exiting." -ForegroundColor Yellow
+            exit 0
+        }
+    }
+}
+New-Item -ItemType Directory -Force -Path "$PSScriptRoot\logs" | Out-Null
+Set-Content -Path $PidFile -Value $PID
+
 # Vercel credentials / .env are no longer needed here: the named tunnel gives a stable API
 # hostname, so NEXT_PUBLIC_API_URL is set once in Vercel and never patched per-restart. The Python
 # processes still read .env directly via config.py.
